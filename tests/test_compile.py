@@ -1,5 +1,6 @@
 import ctypes
 import math
+
 import pytest
 
 from py_llvm_compile import (
@@ -8,7 +9,7 @@ from py_llvm_compile import (
     condition,
     cstring,
     double_t,
-    eval as ast_eval,
+    evaluate,
     extern,
     fix,
     float_t,
@@ -170,7 +171,15 @@ def test_sparse_scalar_product():
     a_val = ctypes.ARRAY(ctypes.c_double, 3)(10.0, 2.0, 4.0)
     b_idx = ctypes.ARRAY(ctypes.c_int32, 3)(1, 2, 3)
     b_val = ctypes.ARRAY(ctypes.c_double, 3)(3.0, 99.0, 5.0)
-    assert z(0.0, 3, ctypes.pointer(a_idx), ctypes.pointer(a_val), 3, ctypes.pointer(b_idx), ctypes.pointer(b_val)) == pytest.approx(26.0)
+    assert z(
+        0.0,
+        3,
+        ctypes.pointer(a_idx),
+        ctypes.pointer(a_val),
+        3,
+        ctypes.pointer(b_idx),
+        ctypes.pointer(b_val),
+    ) == pytest.approx(26.0)
 
 
 def test_unary_ops():
@@ -254,4 +263,4 @@ def test_eval_vs_jit_equivalence():
 
     compiled = llvm_compile_ordered(expr, [("x", int32_t), ("y", int32_t)])
     for xv, yv in [(10, 3), (3, 10), (5, 5), (-4, 2), (2, -4)]:
-        assert compiled(xv, yv) == ast_eval(expr, {"x": xv, "y": yv})
+        assert compiled(xv, yv) == evaluate(expr, {"x": xv, "y": yv})

@@ -7,7 +7,7 @@ from py_llvm_compile.ast import (
     condition,
     cstring,
     double_t,
-    eval as ast_eval,
+    evaluate,
     extern,
     fix,
     float_t,
@@ -26,23 +26,23 @@ def test_condition_and_eval():
     x = variable("x")
     e = condition(x, on_true=1 + x, on_false=x + 2)
     assert str(e) == "x?radd(x,1):add(x,2)"
-    assert ast_eval(e, {"x": 0}) == 2
-    assert ast_eval(e, {"x": 5}) == 6
+    assert evaluate(e, {"x": 0}) == 2
+    assert evaluate(e, {"x": 5}) == 6
 
 
 def test_call_eval():
     x = variable("x")
     y = variable("y")
     f = variable("f")
-    assert ast_eval(f(x, y), {"f": lambda z, w: z + w, "x": 1, "y": 2}) == 3
+    assert evaluate(f(x, y), {"f": lambda z, w: z + w, "x": 1, "y": 2}) == 3
 
 
 def test_fix_lambda_eval():
     x = variable("x")
     f = variable("f")
     fact = fix(f, lamb([x], [int32_t], condition(x > 0, x * f(x - 1), 1)))
-    assert ast_eval(fact(5), {}) == 120
-    assert ast_eval(fact(0), {}) == 1
+    assert evaluate(fact(5), {}) == 120
+    assert evaluate(fact(0), {}) == 1
 
 
 def test_function_and_extern_eval():
@@ -50,7 +50,7 @@ def test_function_and_extern_eval():
     y = variable("y")
     e = function("z", [x, y], [int32_t, int32_t], x + y)
     expr = e(1, 2) + extern("z", int32_t, [int32_t, int32_t])(2, 3)
-    assert ast_eval(expr, {"y": 7}) == 8
+    assert evaluate(expr, {"y": 7}) == 8
 
 
 def test_type_representations_and_coercions():

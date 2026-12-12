@@ -8,6 +8,10 @@
 # (at your option) any later version.
 
 from .ast import (
+    ASTType,
+    ASTVisitor,
+    EvalVisitor,
+    TypeVisitor,
     array,
     binop,
     bool_t,
@@ -17,7 +21,7 @@ from .ast import (
     const,
     cstring,
     double_t,
-    eval,
+    evaluate,
     expression,
     extern,
     fix,
@@ -39,9 +43,19 @@ from .compile import (
     llvm_compile_closed,
     llvm_compile_ordered,
 )
-from .llvm_w import llvm_dump_module
+from .llvm_w import (
+    CompiledFunction,
+    CompiledOrderedFunction,
+    llvm_dump_module,
+)
 
 __all__ = [
+    "ASTType",
+    "ASTVisitor",
+    "CompiledFunction",
+    "CompiledOrderedFunction",
+    "EvalVisitor",
+    "TypeVisitor",
     "array",
     "binop",
     "bool_t",
@@ -51,7 +65,7 @@ __all__ = [
     "const",
     "cstring",
     "double_t",
-    "eval",
+    "evaluate",
     "expression",
     "extern",
     "fix",

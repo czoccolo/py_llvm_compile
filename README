@@ -12,10 +12,9 @@ With uv:
 
     uv sync
 
-Running the examples
---------------------
-This package currently has no documentation beyond the examples
-(provided as tests) in the code:
+Running tests and linter
+------------------------
+Examples and tests live in `tests/`:
 
-    .venv/bin/python -m py_llvm_compile.ast
-    .venv/bin/python -m py_llvm_compile.compile
+    .venv/bin/pytest -v
+    .venv/bin/ruff check src tests

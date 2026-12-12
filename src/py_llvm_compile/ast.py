@@ -15,351 +15,503 @@
 # You should have received a copy of the GNU General Public License
 # along with py_llvm_compile.  If not, see <http://www.gnu.org/licenses/>.
 
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any, Generic, TypeVar
+
+T = TypeVar("T")
+
+_BINOPS = (
+    "add",
+    "and",
+    "divmod",
+    "floordiv",
+    "lshift",
+    "mod",
+    "mul",
+    "or",
+    "pow",
+    "radd",
+    "rand",
+    "rdivmod",
+    "rfloordiv",
+    "rlshift",
+    "rmod",
+    "rmul",
+    "ror",
+    "rpow",
+    "rrshift",
+    "rshift",
+    "rsub",
+    "rtruediv",
+    "rxor",
+    "sub",
+    "truediv",
+    "xor",
+    "getitem",
+)
+_CMPOPS = ("eq", "ge", "gt", "le", "lt", "ne")
+_UNOPS = ("abs", "invert", "neg", "pos")
+
+
 class expression:
     @staticmethod
-    def _loadbinops():
-        binops=('add','and','divmod','floordiv','lshift','mod','mul','or','pow','radd','rand','rdivmod','rfloordiv','rlshift','rmod','rmul','ror','rpow','rrshift','rshift','rsub','rtruediv','rxor','sub','truediv','xor','getitem')
-        cmpops=('eq','ge','gt','le','lt','ne')
-        for i in binops+cmpops:
-            setattr(expression,'__'+i+'__',lambda s,o,ii=i:binop(ii,s,box(o)))
+    def _load_binops() -> None:
+        for op in _BINOPS + _CMPOPS:
+            setattr(
+                expression,
+                f"__{op}__",
+                lambda self, other, _op=op: binop(_op, self, box(other)),
+            )
+
     @staticmethod
-    def _loadunops():
-        unops=('abs','invert','neg','pos')
-        for i in unops:
-            setattr(expression,'__'+i+'__',lambda s,ii=i:unaryop(ii,s))
-    def __call__(self,*arg):
-        return callexpr(self,arg)
-    def __str__(self):
-        pass
-    def __repr__(self):return str(self)
-    def _accept(self,v):
-        pass
-    def displ(self,v):
-        return binop('displ',self,box(v))
+    def _load_unops() -> None:
+        for op in _UNOPS:
+            setattr(expression, f"__{op}__", lambda self, _op=op: unaryop(_op, self))
 
-expression._loadbinops()
-expression._loadunops()
+    def __call__(self, *args: Any) -> callexpr:
+        return callexpr(self, args)
 
-# not overloaded:
-# __cmp__
-# __class__
-# __delattr__
-# __new__ 
-# __doc__
-# __getattribute__
-# __getnewargs__
-# __setattr__
-# __hash__
-# __str__
-# __init__
-# __index__
-# basic type constructors (int, float, long)
-# hex, oct
-# nonzero
+    def __str__(self) -> str:
+        raise NotImplementedError
+
+    def __repr__(self) -> str:
+        return str(self)
+
+    def _accept(self, visitor: ASTVisitor[T]) -> T:
+        raise NotImplementedError
+
+    def displ(self, offset: Any) -> binop:
+        return binop("displ", self, box(offset))
+
+
+expression._load_binops()
+expression._load_unops()
+
 
 class callexpr(expression):
-    def __init__(self, fun, args):
-        self.__fun=fun
-        self.__args=[box(i) for i in args]
-    def __str__(self):
-        return str(self.__fun)+str(self.__args)
-    def _accept(self,v):
-        return v.visitCall(self.__fun,self.__args)
+    def __init__(self, fun: expression, args: Sequence[Any]) -> None:
+        self._fun = fun
+        self._args = [box(arg) for arg in args]
+
+    def __str__(self) -> str:
+        return f"{self._fun}{self._args}"
+
+    def _accept(self, visitor: ASTVisitor[T]) -> T:
+        return visitor.visit_call(self._fun, self._args)
+
 
 class binop(expression):
-    def __init__(self, op, left, right):
-        self.__op=op
-        self.__left=left
-        self.__right=right
-    def __str__(self):
-        return self.__op+'('+str(self.__left)+','+str(self.__right)+')'
-    def _accept(self,v):
-        return v.visit2(self.__op,self.__left,self.__right)
+    def __init__(self, op: str, left: expression, right: expression) -> None:
+        self._op = op
+        self._left = left
+        self._right = right
+
+    def __str__(self) -> str:
+        return f"{self._op}({self._left},{self._right})"
+
+    def _accept(self, visitor: ASTVisitor[T]) -> T:
+        return visitor.visit_binary(self._op, self._left, self._right)
+
 
 class unaryop(expression):
-    def __init__(self, op, left):
-        self.__op=op
-        self.__left=left
-    def __str__(self):
-        return self.__op+'('+str(self.__left)+')'
-    def _accept(self,v):
-        return v.visit1(self.__op,self.__left)
+    def __init__(self, op: str, operand: expression) -> None:
+        self._op = op
+        self._operand = operand
+
+    def __str__(self) -> str:
+        return f"{self._op}({self._operand})"
+
+    def _accept(self, visitor: ASTVisitor[T]) -> T:
+        return visitor.visit_unary(self._op, self._operand)
+
 
 class variable(expression):
-    def __init__(self, n=None):
-        self.__name=n if not n is None else '_var_$'+str(id(self))
-    def __str__(self):
-        return self.__name
-    def _accept(self,v):
-        return v.visitN(self.__name)
-    def name(self):
-        return self.__name
+    def __init__(self, name: str | None = None) -> None:
+        self._name = name if name is not None else f"_var_${id(self)}"
+
+    def __str__(self) -> str:
+        return self._name
+
+    def _accept(self, visitor: ASTVisitor[T]) -> T:
+        return visitor.visit_var(self._name)
+
+    def name(self) -> str:
+        return self._name
+
 
 class const(expression):
-    def __init__(self, v):
-        self.__value=v
-    def __str__(self):
-        return str(self.__value)
-    def _accept(self,v):
-        return v.visitC(self.__value)
+    def __init__(self, value: Any) -> None:
+        self._value = value
+
+    def __str__(self) -> str:
+        return str(self._value)
+
+    def _accept(self, visitor: ASTVisitor[T]) -> T:
+        return visitor.visit_const(self._value)
+
 
 class condition(expression):
-    def __init__(self, cond, on_true, on_false):
-        self.__cond=box(cond)
-        self.__left=box(on_true)
-        self.__right=box(on_false)
-    def __str__(self):
-        return str(self.__cond)+'?'+str(self.__left)+':'+str(self.__right)
-    def _accept(self,v):
-        return v.visitIf(self.__cond,self.__left,self.__right)
+    def __init__(self, cond: Any, on_true: Any, on_false: Any) -> None:
+        self._cond = box(cond)
+        self._on_true = box(on_true)
+        self._on_false = box(on_false)
+
+    def __str__(self) -> str:
+        return f"{self._cond}?{self._on_true}:{self._on_false}"
+
+    def _accept(self, visitor: ASTVisitor[T]) -> T:
+        return visitor.visit_if(self._cond, self._on_true, self._on_false)
+
 
 class extern(expression):
-    def __init__(self, name, return_type, types):
-        self.__name      = name
-        self.__return_ty = return_type
-        self.__types     = types
-    def __str__(self):
-        return 'extern '+str(self.__return_ty)+' '+self.__name+'('+str(self.__types)+')'
-    def _accept(self,v):
-        return v.visitExtern(self.__name,self.__return_ty,self.__types)
+    def __init__(self, name: str, return_type: ASTType, param_types: Sequence[ASTType]) -> None:
+        self._name = name
+        self._return_type = return_type
+        self._param_types = list(param_types)
+
+    def __str__(self) -> str:
+        return f"extern {self._return_type} {self._name}({self._param_types})"
+
+    def _accept(self, visitor: ASTVisitor[T]) -> T:
+        return visitor.visit_extern(self._name, self._return_type, self._param_types)
+
 
 class function(expression):
-    def __init__(self, name, vars, types, expr):
-        self.__name      = name
-        self.__var_types = list(zip(vars,types))
-        self.__vars      = vars
-        self.__types     = types
-        self.__expr      = expr
-    def __str__(self):
-        return 'function '+self.__name+'('+str(self.__var_types)+','+str(self.__expr)+')'
-    def _accept(self,v):
-        return v.visitFunc(self.__name,self.__vars,self.__types,self.__expr)
+    def __init__(
+        self,
+        name: str,
+        params: Sequence[variable],
+        param_types: Sequence[ASTType],
+        expr: expression,
+    ) -> None:
+        self._name = name
+        self._params = list(params)
+        self._param_types = list(param_types)
+        self._var_types = list(zip(self._params, self._param_types, strict=True))
+        self._expr = expr
+
+    def __str__(self) -> str:
+        return f"function {self._name}({self._var_types},{self._expr})"
+
+    def _accept(self, visitor: ASTVisitor[T]) -> T:
+        return visitor.visit_func(self._name, self._params, self._param_types, self._expr)
+
 
 class lamb(expression):
-    def __init__(self, vars, types, expr):
-        self.__var_types = list(zip(vars,types))
-        self.__vars      = vars
-        self.__types     = types
-        self.__expr      = expr
-    def __str__(self):
-        return 'lamb('+str(self.__var_types)+','+str(self.__expr)+')'
-    def _accept(self,v,fixVarName=None):
-        return v.visitLambda(self.__vars,self.__types,self.__expr,fixVarName=fixVarName)
-    def lamb_int(self):
-        return (self.__var_types,self.__expr)
+    def __init__(
+        self,
+        params: Sequence[variable],
+        param_types: Sequence[ASTType],
+        expr: expression,
+    ) -> None:
+        self._params = list(params)
+        self._param_types = list(param_types)
+        self._var_types = list(zip(self._params, self._param_types, strict=True))
+        self._expr = expr
+
+    def __str__(self) -> str:
+        return f"lamb({self._var_types},{self._expr})"
+
+    def _accept(self, visitor: ASTVisitor[T], fix_var_name: str | None = None) -> T:
+        return visitor.visit_lambda(
+            self._params, self._param_types, self._expr, fix_var_name=fix_var_name
+        )
+
+    def lamb_int(self) -> tuple[list[tuple[variable, ASTType]], expression]:
+        return (self._var_types, self._expr)
+
 
 class fix(expression):
-    def __init__(self, var, expr):
-        self.__var=var.name()
-        self.__expr=expr
-    def __str__(self):
-        return 'fix('+str(self.__var)+','+str(self.__expr)+')'
-    def _accept(self,v):
-        return v.visitFix(self.__var,self.__expr)
+    def __init__(self, var: variable, expr: expression) -> None:
+        self._var = var.name()
+        self._expr = expr
 
-def box(expr):
-    if isinstance(expr,expression):
+    def __str__(self) -> str:
+        return f"fix({self._var},{self._expr})"
+
+    def _accept(self, visitor: ASTVisitor[T]) -> T:
+        return visitor.visit_fix(self._var, self._expr)
+
+
+def box(expr: Any) -> expression:
+    if isinstance(expr, expression):
         return expr
-    else:
-        return const(expr)
+    return const(expr)
 
-class visitor(object):
-    def visitC(self,v):
-        pass
-    def visitN(self,name):
-        pass
-    def visit1(self,op,l):
-        pass
-    def visit2(self,op,l,r):
-        pass
-    def visitIf(self,cond,left,right):
-        pass
-    def visitFix(self,varName,expr):
-        pass
-    def visitExtern(self,name,rt,types):
-        pass
-    def visitFunc(self,name,vars,types,expr):
-        pass
-    def visitLambda(self,vars,types,expr,fixVarName=None):
-        pass
-    def visitCall(self,fun,args):
-        pass
 
-class eval_visitor(visitor):
-    def __init__(self,vars,ops):
-        self.vars=vars
-        self.ops=ops
-    def new_scope(self,assignments):
-        nv=eval_visitor(self.vars.copy(),self.ops)
-        for (name,val) in assignments:
-            nv.vars[name]=val
-        return nv
-    def __str__(self):
-        return 'scope('+str(self.vars)+','+str(self.ops)+')'
-    def visitC(self,v):
-        return v
-    def visitN(self,name):
-        return self.vars[name]
-    def visit1(self,op,l):
-        return self.ops[op](l._accept(self))
-    def visit2(self,op,l,r):
-        return self.ops[op](l._accept(self),r._accept(self))
-    def visitIf(self,cond,left,right):
-        return left._accept(self) if cond._accept(self) else right._accept(self)
-    def visitLambda(self,vars,types,expr,fixVarName=None):
-        vars=[v.name() for v in vars]
-        return (lambda ev=self,v=vars,ty=types,ex=expr:lambda *args: ex._accept(ev.new_scope(zip(v,(t(a) for (t,a) in zip(ty,args))))))()
-    def visitExtern(self,name,rt,types):
-        return self.ops['$ext.'+name]
-    def visitFunc(self,name,vars,types,expr):
-        #imperfect emulation: cannot export function definition
-        fun=self.visitLambda(vars,types,expr)
-        self.ops['$ext.'+name]=fun
+class ASTVisitor(Generic[T]):
+    def visit_const(self, value: Any) -> T:
+        raise NotImplementedError
+
+    def visit_var(self, name: str) -> T:
+        raise NotImplementedError
+
+    def visit_unary(self, op: str, operand: expression) -> T:
+        raise NotImplementedError
+
+    def visit_binary(self, op: str, left: expression, right: expression) -> T:
+        raise NotImplementedError
+
+    def visit_if(self, cond: expression, on_true: expression, on_false: expression) -> T:
+        raise NotImplementedError
+
+    def visit_fix(self, var_name: str, expr: expression) -> T:
+        raise NotImplementedError
+
+    def visit_extern(self, name: str, return_type: ASTType, param_types: Sequence[ASTType]) -> T:
+        raise NotImplementedError
+
+    def visit_func(
+        self,
+        name: str,
+        params: Sequence[variable],
+        param_types: Sequence[ASTType],
+        expr: expression,
+    ) -> T:
+        raise NotImplementedError
+
+    def visit_lambda(
+        self,
+        params: Sequence[variable],
+        param_types: Sequence[ASTType],
+        expr: expression,
+        fix_var_name: str | None = None,
+    ) -> T:
+        raise NotImplementedError
+
+    def visit_call(self, fun: expression, args: Sequence[expression]) -> T:
+        raise NotImplementedError
+
+
+class EvalVisitor(ASTVisitor[Any]):
+    def __init__(self, env: Mapping[str, Any], ops: dict[str, Callable[..., Any]]) -> None:
+        self.env: dict[str, Any] = dict(env)
+        self.ops = ops
+
+    def new_scope(self, assignments: Iterable[tuple[str, Any]]) -> EvalVisitor:
+        child = EvalVisitor(self.env.copy(), self.ops)
+        for name, val in assignments:
+            child.env[name] = val
+        return child
+
+    def __str__(self) -> str:
+        return f"scope({self.env},{self.ops})"
+
+    def visit_const(self, value: Any) -> Any:
+        return value
+
+    def visit_var(self, name: str) -> Any:
+        return self.env[name]
+
+    def visit_unary(self, op: str, operand: expression) -> Any:
+        return self.ops[op](operand._accept(self))
+
+    def visit_binary(self, op: str, left: expression, right: expression) -> Any:
+        return self.ops[op](left._accept(self), right._accept(self))
+
+    def visit_if(self, cond: expression, on_true: expression, on_false: expression) -> Any:
+        return on_true._accept(self) if cond._accept(self) else on_false._accept(self)
+
+    def visit_lambda(
+        self,
+        params: Sequence[variable],
+        param_types: Sequence[ASTType],
+        expr: expression,
+        fix_var_name: str | None = None,
+    ) -> Callable[..., Any]:
+        param_names = [v.name() for v in params]
+
+        def fn(*args: Any) -> Any:
+            coerced = [t(a) for t, a in zip(param_types, args, strict=True)]
+            return expr._accept(self.new_scope(zip(param_names, coerced, strict=True)))
+
+        return fn
+
+    def visit_extern(self, name: str, return_type: ASTType, param_types: Sequence[ASTType]) -> Any:
+        return self.ops[f"$ext.{name}"]
+
+    def visit_func(
+        self,
+        name: str,
+        params: Sequence[variable],
+        param_types: Sequence[ASTType],
+        expr: expression,
+    ) -> Callable[..., Any]:
+        # Imperfect emulation: cannot export function definition
+        fun = self.visit_lambda(params, param_types, expr)
+        self.ops[f"$ext.{name}"] = fun
         return fun
-    def visitFix(self,varName,expr):
-        revisitor=eval_visitor(self.vars.copy(),self.ops)
-        revisitor.vars[varName]=lambda *args: expr._accept(revisitor)(*args)
-        return revisitor.vars[varName]
-    def visitCall(self,fun,args):
-        return self.ops['call'](fun._accept(self),(i._accept(self) for i in args))
 
-def __ni(x,y):raise(NotImplementedError())
+    def visit_fix(self, var_name: str, expr: expression) -> Callable[..., Any]:
+        revisitor = EvalVisitor(self.env.copy(), self.ops)
+        revisitor.env[var_name] = lambda *args: expr._accept(revisitor)(*args)
+        return revisitor.env[var_name]
 
-python_ops={'add':lambda x,y:x + y,
-            'and':lambda x,y:x and y,
-            'div':lambda x,y:x / y,
-            'divmod':lambda x,y:divmod(x, y),
-            'floordiv':lambda x,y:x // y,
-            'lshift':lambda x,y:x << y,
-            'mod':lambda x,y:x % y,
-            'mul':lambda x,y:x * y,
-            'or':lambda x,y:x or y,
-            'pow':lambda x,y:x ** y,
-            'rshift':lambda x,y:x >> y,
-            'sub':lambda x,y:x - y,
-            'truediv':lambda x,y:x / y,
-            'xor':lambda x,y:x ^ y,
-            
-            'radd':lambda y,x:x + y,
-            'rand':lambda y,x:x and y,
-            'rdiv':lambda y,x:x / y,
-            'rdivmod':lambda y,x:divmod(x, y),
-            'rfloordiv':lambda y,x:x // y,
-            'rlshift':lambda y,x:x << y,
-            'rmod':lambda y,x:x % y,
-            'rmul':lambda y,x:x * y,
-            'ror':lambda y,x:x or y,
-            'rpow':lambda y,x:x ** y,
-            'rrshift':lambda y,x:x >> y,
-            'rsub':lambda y,x:x - y,
-            'rtruediv':lambda y,x:x / y,
-            'rxor':lambda y,x:x ^ y,
+    def visit_call(self, fun: expression, args: Sequence[expression]) -> Any:
+        return self.ops["call"](fun._accept(self), (arg._accept(self) for arg in args))
 
-            'getitem':lambda x,y:x[y],
-            'call':lambda x,y:x(*y),
-            
-            'eq':lambda x,y: x == y,
-            'ge':lambda x,y: x >= y,
-            'gt':lambda x,y: x >  y,
-            'le':lambda x,y: x <= y,
-            'lt':lambda x,y: x <  y,
-            'ne':lambda x,y: x != y,
 
-            'invert':lambda x: ~x,
-            'abs':lambda x: abs(x),
-            'neg':lambda x: -x,
-            'pos':lambda x: +x
-            }
+PYTHON_OPS: dict[str, Callable[..., Any]] = {
+    "add": lambda x, y: x + y,
+    "and": lambda x, y: x and y,
+    "div": lambda x, y: x / y,
+    "divmod": lambda x, y: divmod(x, y),
+    "floordiv": lambda x, y: x // y,
+    "lshift": lambda x, y: x << y,
+    "mod": lambda x, y: x % y,
+    "mul": lambda x, y: x * y,
+    "or": lambda x, y: x or y,
+    "pow": lambda x, y: x**y,
+    "rshift": lambda x, y: x >> y,
+    "sub": lambda x, y: x - y,
+    "truediv": lambda x, y: x / y,
+    "xor": lambda x, y: x ^ y,
+    "radd": lambda y, x: x + y,
+    "rand": lambda y, x: x and y,
+    "rdiv": lambda y, x: x / y,
+    "rdivmod": lambda y, x: divmod(x, y),
+    "rfloordiv": lambda y, x: x // y,
+    "rlshift": lambda y, x: x << y,
+    "rmod": lambda y, x: x % y,
+    "rmul": lambda y, x: x * y,
+    "ror": lambda y, x: x or y,
+    "rpow": lambda y, x: x**y,
+    "rrshift": lambda y, x: x >> y,
+    "rsub": lambda y, x: x - y,
+    "rtruediv": lambda y, x: x / y,
+    "rxor": lambda y, x: x ^ y,
+    "getitem": lambda x, y: x[y],
+    "call": lambda x, y: x(*y),
+    "eq": lambda x, y: x == y,
+    "ge": lambda x, y: x >= y,
+    "gt": lambda x, y: x > y,
+    "le": lambda x, y: x <= y,
+    "lt": lambda x, y: x < y,
+    "ne": lambda x, y: x != y,
+    "invert": lambda x: ~x,
+    "abs": lambda x: abs(x),
+    "neg": lambda x: -x,
+    "pos": lambda x: +x,
+}
 
-def eval(expression, vars, ops=python_ops):
-    return expression._accept(eval_visitor(vars,ops))
 
-class type_visitor(object):
-    def integer(self,bits): pass
-    def real(self,bits): pass
-    def pointer(self, type): pass
-    def array(self, type, l): pass
-    def struct(self, types): pass
+def evaluate(
+    expr: expression,
+    env: Mapping[str, Any],
+    ops: dict[str, Callable[..., Any]] | None = None,
+) -> Any:
+    active_ops = PYTHON_OPS.copy() if ops is None else ops
+    return expr._accept(EvalVisitor(env, active_ops))
 
-class type(object):
-    def __call__(self,x):
-        return x
-    def __str__(self):return 'type'
-    def __repr__(self):return str(self)
-    def _accept(self,v):
-        pass
 
-class integer(type):
-    def __init__(self,bits=32):
-        self.bits=bits
-    def __call__(self,x):
-        if self.bits==1: return 1 if x else 0
-        return int(x) & ((1 << self.bits) - 1)
-    def __str__(self):
-        return 'bool_t' if self.bits==1 else 'int'+str(self.bits)+'_t'
-    def _accept(self,v):
-        return v.integer(self.bits)
+class TypeVisitor(Generic[T]):
+    def integer(self, bits: int) -> T:
+        raise NotImplementedError
 
-class real(type):
-    def __init__(self,bits=64):
-        self.bits=bits
-    def __call__(self,x):
-        return float(x)
-    def __str__(self):
-        return 'float_t' if self.bits==32 else 'double_t' if self.bits==64 else 'real_'+str(self.bits)+'_t'
-    def _accept(self,v):
-        return v.real(self.bits)
+    def real(self, bits: int) -> T:
+        raise NotImplementedError
 
-class pointer(type):
-    def __init__(self,pointee):
-        self.element=pointee
-    def __str__(self):
-        return str(self.element)+'*'
-    def _accept(self,v):
-        return v.pointer(self.element)
+    def pointer(self, elem_type: ASTType) -> T:
+        raise NotImplementedError
 
-class array(type):
-    def __init__(self,element,l):
-        self.element=element
-        self.len=l
-    def __str__(self):
-        return str(self.element)+'['+str(self.len)+']'
-    def _accept(self,v):
-        return v.array(self.element,self.len)
+    def array(self, elem_type: ASTType, length: int) -> T:
+        raise NotImplementedError
 
-class struct(type):
-    def __init__(self,types):
-        self.types=types
-    def __call__(self,xs):
-        return [t(x) for (x,t) in zip(xs,self.types)]
-    def __str__(self):
+    def struct(self, field_types: Sequence[ASTType]) -> T:
+        raise NotImplementedError
+
+
+class ASTType:
+    def __call__(self, value: Any) -> Any:
+        return value
+
+    def __str__(self) -> str:
+        return "type"
+
+    def __repr__(self) -> str:
+        return str(self)
+
+    def _accept(self, visitor: TypeVisitor[T]) -> T:
+        raise NotImplementedError
+
+
+class integer(ASTType):
+    def __init__(self, bits: int = 32) -> None:
+        self.bits = bits
+
+    def __call__(self, value: Any) -> int:
+        if self.bits == 1:
+            return 1 if value else 0
+        return int(value) & ((1 << self.bits) - 1)
+
+    def __str__(self) -> str:
+        return "bool_t" if self.bits == 1 else f"int{self.bits}_t"
+
+    def _accept(self, visitor: TypeVisitor[T]) -> T:
+        return visitor.integer(self.bits)
+
+
+class real(ASTType):
+    def __init__(self, bits: int = 64) -> None:
+        self.bits = bits
+
+    def __call__(self, value: Any) -> float:
+        return float(value)
+
+    def __str__(self) -> str:
+        if self.bits == 32:
+            return "float_t"
+        if self.bits == 64:
+            return "double_t"
+        return f"real_{self.bits}_t"
+
+    def _accept(self, visitor: TypeVisitor[T]) -> T:
+        return visitor.real(self.bits)
+
+
+class pointer(ASTType):
+    def __init__(self, pointee: ASTType) -> None:
+        self.element = pointee
+
+    def __str__(self) -> str:
+        return f"{self.element}*"
+
+    def _accept(self, visitor: TypeVisitor[T]) -> T:
+        return visitor.pointer(self.element)
+
+
+class array(ASTType):
+    def __init__(self, element: ASTType, length: int) -> None:
+        self.element = element
+        self.length = length
+
+    def __str__(self) -> str:
+        return f"{self.element}[{self.length}]"
+
+    def _accept(self, visitor: TypeVisitor[T]) -> T:
+        return visitor.array(self.element, self.length)
+
+
+class struct(ASTType):
+    def __init__(self, field_types: Sequence[ASTType]) -> None:
+        self.types = list(field_types)
+
+    def __call__(self, values: Iterable[Any]) -> list[Any]:
+        return [t(x) for x, t in zip(values, self.types, strict=True)]
+
+    def __str__(self) -> str:
         return str(self.types)
-    def _accept(self,v):
-        return v.struct(self.types)
 
-bool_t  = integer(1)
-int8_t  = integer(8)
+    def _accept(self, visitor: TypeVisitor[T]) -> T:
+        return visitor.struct(self.types)
+
+
+bool_t = integer(1)
+int8_t = integer(8)
 int32_t = integer(32)
 int64_t = integer(64)
 float_t = real(32)
 double_t = real(64)
 cstring = pointer(int8_t)
-
-def _test():
-    x=variable('x')
-    y=variable('y')
-    f=variable('f')
-    e=condition(x,on_true=1+x,on_false=x+2)
-    print(e)
-    v={'x':0}
-    print(eval(e,v))
-    print(eval(f(x,y),{'f':lambda z,w:z+w,'x':1,'y':2}))
-    
-    e=fix(f,lamb([x],[int32_t],condition(x>0,x*f(x-1),1)))
-    print(e(y))
-    e=function('z',[x,y],[int32_t,int32_t],x+y)
-    print(e(1,2)+extern('z',int32_t,[int32_t,int32_t])(2,3))
-    print(eval(e(1,2)+extern('z',int32_t,[int32_t,int32_t])(2,3),{'y':7}))
-
-if __name__ == '__main__':
-    _test()
