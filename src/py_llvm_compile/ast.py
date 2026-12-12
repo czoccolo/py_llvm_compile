@@ -18,7 +18,7 @@
 class expression:
     @staticmethod
     def _loadbinops():
-        binops=('add','and','div','divmod','floordiv','lshift','mod','mul','or','pow','radd','rand','rdiv','rdivmod','rfloordiv','rlshift','rmod','rmul','ror','rpow','rrshift','rshift','rsub','rtruediv','rxor','sub','truediv','xor','getitem')
+        binops=('add','and','divmod','floordiv','lshift','mod','mul','or','pow','radd','rand','rdivmod','rfloordiv','rlshift','rmod','rmul','ror','rpow','rrshift','rshift','rsub','rtruediv','rxor','sub','truediv','xor','getitem')
         cmpops=('eq','ge','gt','le','lt','ne')
         for i in binops+cmpops:
             setattr(expression,'__'+i+'__',lambda s,o,ii=i:binop(ii,s,box(o)))

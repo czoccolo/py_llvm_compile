@@ -46,8 +46,11 @@ def type_2_op(op,llvm_t1,llvm_t2):
         return llvm_type_elem(llvm_t1)
     if op=='displ':
         return llvm_t1
-    if op in ('truediv','pow'):
+    if op in ('truediv','rtruediv','pow','rpow'):
         return Type.double()
+    if op in ('divmod','rdivmod'):
+        t = llvm_type_promote(llvm_t1,llvm_t2)
+        return Type.struct([t,t])
     return llvm_type_promote(llvm_t1,llvm_t2)
 
 class type_deduction_visitor(visitor):
@@ -103,24 +106,29 @@ def _llvm_compile(name,expr,type_v,args,types,
     if rt==None:
         rt=expr._accept(type_v)
     fsig=Type.function(rt,types)
-    my_fun=llvm_function(fsig,name,str(expr)+' '+str(args)+':'+str([str(t) for t in types]), internal=internal, unique=unique)
+    key=str(expr)+' '+str(args)+':'+str([str(t) for t in types])
+    my_fun=llvm_function(fsig,name,key, internal=internal, unique=unique)
     if len(my_fun.blocks)!=0:
         return my_fun
-    for (i,n) in enumerate(args):
-        my_fun.args[i].name=n
-    bb=my_fun.append_basic_block('entry')
-    builder=enhanced_builder.new(bb)
-    inh_vars=None
-    if isinstance(parent,compile_visitor):
-        inh_vars=parent.vars
-    cv=compile_visitor(my_fun,args,type_v,builder,inherited_vars=inh_vars)
-    if fixVarName!=None:
-        cv.type_v.vars[fixVarName]=Type.pointer(fsig)
-        cv.vars[fixVarName]=my_fun
-    res=expr._accept(cv)
-    builder.ret(res)
-    llvm_opt_function(my_fun)
-    return my_fun
+    try:
+        for (i,n) in enumerate(args):
+            my_fun.args[i].name=n
+        bb=my_fun.append_basic_block('entry')
+        builder=enhanced_builder.new(bb)
+        inh_vars=None
+        if isinstance(parent,compile_visitor):
+            inh_vars=parent.vars
+        cv=compile_visitor(my_fun,args,type_v,builder,inherited_vars=inh_vars)
+        if fixVarName!=None:
+            cv.type_v.vars[fixVarName]=Type.pointer(fsig)
+            cv.vars[fixVarName]=my_fun
+        res=expr._accept(cv)
+        builder.ret(res)
+        llvm_opt_function(my_fun)
+        return my_fun
+    except Exception:
+        llvm_remove_function(my_fun, key)
+        raise
 
 class compile_visitor(visitor):
     def __init__(self,fun,arg_order,type_v,builder,inherited_vars=None):
@@ -138,7 +146,7 @@ class compile_visitor(visitor):
                      'and':builder.and_,
                      'div':builder.div,
                      'divmod':builder.divmod,
-                     'floordiv':_ni,
+                     'floordiv':builder.floordiv,
                      'lshift':builder.shl,
                      'mod':builder.mod,
                      'mul':builder.mul,
@@ -148,7 +156,7 @@ class compile_visitor(visitor):
                      'rand':builder.and_,
                      'rdiv':_ra(builder.div),
                      'rdivmod':_ra(builder.divmod),
-                     'rfloordiv':_ni,
+                     'rfloordiv':_ra(builder.floordiv),
                      'rlshift':_ra(builder.shl),
                      'rmod':_ra(builder.mod),
                      'rmul':builder.mul,
@@ -179,7 +187,7 @@ class compile_visitor(visitor):
     def visit2(self,op,l,r):
         if not op in ('getitem','displ'):
             tv=self.type_v
-            if op in ('eq','ge','gt','le','lt','ne'):
+            if op in ('eq','ge','gt','le','lt','ne','divmod','rdivmod'):
                 dest_type=llvm_type_promote(l._accept(tv),r._accept(tv))
             else:
                 dest_type=type_2_op(op,l._accept(tv),r._accept(tv))
@@ -442,7 +450,7 @@ def _test8():
                                      (idx0[0]>idx1[0],ssp(acc,
                                                           n0,idx0,val0,
                                                           n1-1,idx1.displ(1),val1.displ(1)),
-                                      ssp(val0[0]*val1[0],
+                                      ssp(acc+val0[0]*val1[0],
                                           n0-1,idx0.displ(1),val0.displ(1),
                                           n1-1,idx1.displ(1),val1.displ(1))))
                                     ),
@@ -484,7 +492,7 @@ def _test8_0():
                                      (idx0[0]>idx1[0],ssp(acc,
                                                           n0,idx0,val0,
                                                           n1-1,idx1.displ(1),val1.displ(1)),
-                                      ssp(val0[0]*val1[0],
+                                      ssp(acc+val0[0]*val1[0],
                                           n0-1,idx0.displ(1),val0.displ(1),
                                           n1-1,idx1.displ(1),val1.displ(1))))
                                     ),

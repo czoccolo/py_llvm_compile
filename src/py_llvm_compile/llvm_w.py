@@ -66,6 +66,7 @@ __llvm_module.data_layout = str(__target_machine.target_data)
 
 __constant_cache = {}
 __function_cache = {}
+__struct_ctypes_cache = {}
 __engines = []
 __last_optimized_ir = None
 
@@ -121,6 +122,12 @@ def llvm_function(sig, name, key, internal=False, unique=False):
             f = llvm_add_function(sig, name)
     __function_cache[key] = f
     return f
+
+
+def llvm_remove_function(fun, key=None):
+    __llvm_module.globals.pop(fun.name, None)
+    if key is not None and __function_cache.get(key) is fun:
+        __function_cache.pop(key, None)
 
 
 def llvm_opt_function(f):
@@ -246,6 +253,12 @@ def ctypes_type(llvm_t):
         if llvm_type_elem(llvm_t) == Type.int(8):
             return ctypes.c_char_p
         return ctypes.c_void_p
+    if isinstance(llvm_t, ir.LiteralStructType):
+        key = tuple(llvm_t.elements)
+        if key not in __struct_ctypes_cache:
+            fields = [(f'f{i}', ctypes_type(el)) for i, el in enumerate(key)]
+            __struct_ctypes_cache[key] = type(f'LLVMStruct_{len(__struct_ctypes_cache)}', (ctypes.Structure,), {'_fields_': fields})
+        return __struct_ctypes_cache[key]
     if isinstance(llvm_t, ir.VoidType):
         return None
     raise TypeError('Cannot convert llvm type ' + str(llvm_t) + ' to ctypes')
@@ -268,6 +281,11 @@ def _from_ctypes_result(llvm_t, res):
         if isinstance(res, bytes):
             return res.decode('utf-8')
         return res
+    if isinstance(llvm_t, ir.LiteralStructType):
+        return tuple(
+            _from_ctypes_result(el_t, getattr(res, f'f{i}'))
+            for i, el_t in enumerate(llvm_t.elements)
+        )
     if llvm_is_pointer(llvm_t):
         try:
             rt = llvm_type_fun(llvm_t)
@@ -311,107 +329,123 @@ class enhanced_builder(ir.IRBuilder):
     def new(basic_block):
         return enhanced_builder(basic_block)
 
-    def coerce(self, llvm_t, llvm_v, nm=''):
+    def coerce(self, llvm_t, llvm_v, name=''):
         if llvm_t == llvm_v.type:
             return llvm_v
         if llvm_is_int(llvm_t) and llvm_t.width == 1:
-            return self.cmp('ne', llvm_v, llvm_rt_value(llvm_v.type, 0), nm)
+            return self.cmp('ne', llvm_v, llvm_rt_value(llvm_v.type, 0), name)
         if llvm_is_int(llvm_t):
             if llvm_is_int(llvm_v.type):
                 if llvm_v.type.width <= llvm_t.width:
-                    return self.sext(llvm_v, llvm_t, name=nm)
+                    return self.sext(llvm_v, llvm_t, name=name)
                 else:
-                    return self.trunc(llvm_v, llvm_t, name=nm)
+                    return self.trunc(llvm_v, llvm_t, name=name)
             if llvm_is_number(llvm_v.type):
-                return self.fptosi(llvm_v, llvm_t, name=nm)
+                return self.fptosi(llvm_v, llvm_t, name=name)
             return llvm_v
         if llvm_is_number(llvm_t):
             if llvm_is_int(llvm_v.type):
-                return self.sitofp(llvm_v, llvm_t, name=nm)
+                return self.sitofp(llvm_v, llvm_t, name=name)
             if llvm_is_number(llvm_v.type):
                 if isinstance(llvm_t, ir.DoubleType) and isinstance(llvm_v.type, ir.FloatType):
-                    return self.fpext(llvm_v, llvm_t, name=nm)
+                    return self.fpext(llvm_v, llvm_t, name=name)
                 if isinstance(llvm_t, ir.FloatType) and isinstance(llvm_v.type, ir.DoubleType):
-                    return self.fptrunc(llvm_v, llvm_t, name=nm)
+                    return self.fptrunc(llvm_v, llvm_t, name=name)
             return llvm_v
         if isinstance(llvm_t, ir.PointerType) and isinstance(llvm_v.type, ir.ArrayType):
             if isinstance(llvm_v, ir.Constant):
                 llvm_v = llvm_create_global_constant(llvm_v)
             zero = llvm_rt_value(Type.int(32), 0)
-            return self.gep(llvm_v, [zero, zero], name=nm)
+            return self.gep(llvm_v, [zero, zero], name=name)
         raise TypeError('Cannot convert ' + str(llvm_v.type) + ' to ' + str(llvm_t))
 
-    def neg(self, llvm_v, nm=''):
+    def neg(self, llvm_v, name=''):
         if llvm_is_int(llvm_v.type):
-            return super().neg(llvm_v, name=nm)
+            return super().neg(llvm_v, name=name)
         if llvm_is_number(llvm_v.type):
-            return self.fneg(llvm_v, name=nm)
+            return self.fneg(llvm_v, name=name)
         raise NotImplementedError()
 
-    def abs(self, llvm_v, nm=''):
+    def abs(self, llvm_v, name=''):
         if llvm_is_int(llvm_v.type):
             neg_v = self.neg(llvm_v)
             pos = self.icmp_signed('>=', llvm_v, ir.Constant(llvm_v.type, 0))
-            return self.select(pos, llvm_v, neg_v, name=nm)
+            return self.select(pos, llvm_v, neg_v, name=name)
         if llvm_is_number(llvm_v.type):
             neg_v = self.neg(llvm_v)
             pos = self.fcmp_ordered('>=', llvm_v, ir.Constant(llvm_v.type, 0.0))
-            return self.select(pos, llvm_v, neg_v, name=nm)
+            return self.select(pos, llvm_v, neg_v, name=name)
         raise NotImplementedError()
 
-    def add(self, llvm_v1, llvm_v2, nm=''):
+    def add(self, llvm_v1, llvm_v2, name=''):
         ty = llvm_v1.type
         if llvm_is_int(ty):
-            return super().add(llvm_v1, llvm_v2, name=nm)
+            return super().add(llvm_v1, llvm_v2, name=name)
         if llvm_is_number(ty):
-            return self.fadd(llvm_v1, llvm_v2, name=nm)
+            return self.fadd(llvm_v1, llvm_v2, name=name)
         raise NotImplementedError()
 
-    def sub(self, llvm_v1, llvm_v2, nm=''):
+    def sub(self, llvm_v1, llvm_v2, name=''):
         ty = llvm_v1.type
         if llvm_is_int(ty):
-            return super().sub(llvm_v1, llvm_v2, name=nm)
+            return super().sub(llvm_v1, llvm_v2, name=name)
         if llvm_is_number(ty):
-            return self.fsub(llvm_v1, llvm_v2, name=nm)
+            return self.fsub(llvm_v1, llvm_v2, name=name)
         raise NotImplementedError()
 
-    def mul(self, llvm_v1, llvm_v2, nm=''):
+    def mul(self, llvm_v1, llvm_v2, name=''):
         ty = llvm_v1.type
         if llvm_is_int(ty):
-            return super().mul(llvm_v1, llvm_v2, name=nm)
+            return super().mul(llvm_v1, llvm_v2, name=name)
         if llvm_is_number(ty):
-            return self.fmul(llvm_v1, llvm_v2, name=nm)
+            return self.fmul(llvm_v1, llvm_v2, name=name)
         raise NotImplementedError()
 
-    def div(self, llvm_v1, llvm_v2, nm=''):
+    def div(self, llvm_v1, llvm_v2, name=''):
         ty = llvm_v1.type
         if llvm_is_int(ty):
-            return self.sdiv(llvm_v1, llvm_v2, name=nm)
+            return self.sdiv(llvm_v1, llvm_v2, name=name)
         if llvm_is_number(ty):
-            return self.fdiv(llvm_v1, llvm_v2, name=nm)
+            return self.fdiv(llvm_v1, llvm_v2, name=name)
         raise NotImplementedError()
 
-    def mod(self, llvm_v1, llvm_v2, nm=''):
+    def floordiv(self, llvm_v1, llvm_v2, name=''):
         ty = llvm_v1.type
         if llvm_is_int(ty):
-            return self.srem(llvm_v1, llvm_v2, name=nm)
+            q = self.sdiv(llvm_v1, llvm_v2, name=name + '.sdiv')
+            r = self.srem(llvm_v1, llvm_v2, name=name + '.srem')
+            zero = ir.Constant(ty, 0)
+            one = ir.Constant(ty, 1)
+            r_nz = self.icmp_signed('!=', r, zero)
+            diff_sign = self.icmp_signed('<', self.xor(r, llvm_v2), zero)
+            adjust = self.and_(r_nz, diff_sign)
+            return self.select(adjust, self.sub(q, one), q, name=name)
         if llvm_is_number(ty):
-            return self.frem(llvm_v1, llvm_v2, name=nm)
+            q = self.fdiv(llvm_v1, llvm_v2, name=name + '.fdiv')
+            floor_intr = llvm_intrinsic('llvm.floor', ty)
+            return self.call(floor_intr, (q,), name=name)
         raise NotImplementedError()
 
-    def divmod(self, llvm_v1, llvm_v2, nm=''):
+    def mod(self, llvm_v1, llvm_v2, name=''):
         ty = llvm_v1.type
         if llvm_is_int(ty):
-            self.sdiv(llvm_v1, llvm_v2, name=nm + '.quot')
-            self.srem(llvm_v1, llvm_v2, name=nm + '.rem')
-            return None
+            return self.srem(llvm_v1, llvm_v2, name=name)
         if llvm_is_number(ty):
-            self.fdiv(llvm_v1, llvm_v2, name=nm + '.quot')
-            self.frem(llvm_v1, llvm_v2, name=nm + '.rem')
-            return None
+            return self.frem(llvm_v1, llvm_v2, name=name)
         raise NotImplementedError()
 
-    def cmp(self, op, llvm_v1, llvm_v2, nm=''):
+    def divmod(self, llvm_v1, llvm_v2, name=''):
+        ty = llvm_v1.type
+        if llvm_is_number(ty):
+            q = self.floordiv(llvm_v1, llvm_v2, name + '.quot')
+            r = self.sub(llvm_v1, self.mul(q, llvm_v2), name + '.rem')
+            struct_ty = Type.struct([ty, ty])
+            agg = ir.Constant(struct_ty, ir.Undefined)
+            agg = self.insert_value(agg, q, 0)
+            return self.insert_value(agg, r, 1, name=name)
+        raise NotImplementedError()
+
+    def cmp(self, op, llvm_v1, llvm_v2, name=''):
         cmpop = {
             'eq': '==',
             'ge': '>=',
@@ -421,14 +455,14 @@ class enhanced_builder(ir.IRBuilder):
             'ne': '!=',
         }[op]
         if llvm_is_int(llvm_v1.type):
-            return self.icmp_signed(cmpop, llvm_v1, llvm_v2, name=nm)
+            return self.icmp_signed(cmpop, llvm_v1, llvm_v2, name=name)
         if llvm_is_number(llvm_v1.type):
-            return self.fcmp_ordered(cmpop, llvm_v1, llvm_v2, name=nm)
+            return self.fcmp_ordered(cmpop, llvm_v1, llvm_v2, name=name)
         raise NotImplementedError()
 
-    def pow(self, llvm_v1, llvm_v2, nm=''):
+    def pow(self, llvm_v1, llvm_v2, name=''):
         pow_intr = llvm_intrinsic('llvm.pow', llvm_v1.type)
-        return self.call(pow_intr, (llvm_v1, llvm_v2), name=nm)
+        return self.call(pow_intr, (llvm_v1, llvm_v2), name=name)
 
 
 class llvm_compiled_fun:
@@ -454,6 +488,42 @@ class llvm_compiled_ordered_fun:
         return self._fn(*args)
 
 
+def _make_struct_trampoline(llvm_fun):
+    fn_ty = llvm_type_fun(llvm_fun.type)
+    ret_ty = fn_ty.return_type
+    tramp_ty = Type.function(Type.void(), list(fn_ty.args) + [Type.pointer(ret_ty)])
+    tramp_name = __llvm_module.get_unique_name(llvm_fun.name + '__sret')
+    tramp = llvm_add_function(tramp_ty, tramp_name)
+    bb = tramp.append_basic_block('entry')
+    b = ir.IRBuilder(bb)
+    res = b.call(llvm_fun, list(tramp.args[:-1]))
+    b.store(res, tramp.args[-1])
+    b.ret_void()
+    return tramp
+
+
 def llvm_compiled_funptr(llvm_fun):
+    fn_ty = llvm_type_fun(llvm_fun.type)
+    if isinstance(fn_ty.return_type, ir.LiteralStructType):
+        tramp = _make_struct_trampoline(llvm_fun)
+        addr = _jit_compile_function(tramp)
+        struct_cls = ctypes_type(fn_ty.return_type)
+        cproto = ctypes.CFUNCTYPE(
+            None,
+            *(ctypes_type(t) for t in fn_ty.args),
+            ctypes.POINTER(struct_cls),
+        )
+        cfunc = cproto(addr)
+        arg_types = tuple(fn_ty.args)
+        ret_type = fn_ty.return_type
+
+        def wrapper(*args):
+            cargs = [_to_ctypes_arg(t, a) for t, a in zip(arg_types, args)]
+            out = struct_cls()
+            cfunc(*cargs, ctypes.byref(out))
+            return _from_ctypes_result(ret_type, out)
+
+        return wrapper
+
     addr = _jit_compile_function(llvm_fun)
-    return llvm_funptr(llvm_type_fun(llvm_fun.type), addr)
+    return llvm_funptr(fn_ty, addr)
