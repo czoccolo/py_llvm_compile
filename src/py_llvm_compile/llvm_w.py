@@ -264,10 +264,15 @@ def ctypes_type(llvm_t: ir.Type) -> Any:
         return ctypes.c_float
     if isinstance(llvm_t, ir.DoubleType):
         return ctypes.c_double
-    if llvm_is_pointer(llvm_t):
-        if llvm_type_elem(llvm_t) == LLVMType.int(8):
+    if isinstance(llvm_t, ir.PointerType):
+        pointee = llvm_t.pointee
+        if pointee == LLVMType.int(8):
             return ctypes.c_char_p
-        return ctypes.c_void_p
+        if isinstance(pointee, (ir.FunctionType, ir.VoidType)):
+            return ctypes.c_void_p
+        return ctypes.POINTER(ctypes_type(pointee))
+    if isinstance(llvm_t, ir.ArrayType):
+        return ctypes_type(llvm_t.element) * llvm_t.count
     if isinstance(llvm_t, ir.LiteralStructType):
         key = tuple(llvm_t.elements)
         if key not in _struct_ctypes_cache:
@@ -284,13 +289,23 @@ def ctypes_type(llvm_t: ir.Type) -> Any:
 
 
 def _to_ctypes_arg(llvm_t: ir.Type, py_v: Any) -> Any:
-    if llvm_t == LLVMType.pointer(LLVMType.int(8)):
-        if isinstance(py_v, str):
-            return py_v.encode("utf-8")
-        return py_v
-    if llvm_is_pointer(llvm_t):
-        if isinstance(py_v, (ctypes.Array, ctypes._Pointer)):
-            return ctypes.cast(py_v, ctypes.c_void_p)
+    if isinstance(llvm_t, ir.PointerType):
+        pointee = llvm_t.pointee
+        if pointee == LLVMType.int(8):
+            if isinstance(py_v, str):
+                return py_v.encode("utf-8")
+            return py_v
+        if isinstance(pointee, (ir.FunctionType, ir.VoidType)):
+            if isinstance(py_v, (ctypes.Array, ctypes._Pointer)):
+                return ctypes.cast(py_v, ctypes.c_void_p)
+            return py_v
+        # Safely decay POINTER(T[N]) -> POINTER(T) when element types match
+        if (
+            isinstance(py_v, ctypes._Pointer)
+            and issubclass(py_v._type_, ctypes.Array)
+            and py_v._type_._type_ is ctypes_type(pointee)
+        ):
+            return ctypes.cast(py_v, ctypes.POINTER(ctypes_type(pointee)))
         return py_v
     return py_v
 

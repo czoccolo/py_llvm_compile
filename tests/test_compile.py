@@ -264,3 +264,35 @@ def test_eval_vs_jit_equivalence():
     compiled = llvm_compile_ordered(expr, [("x", int32_t), ("y", int32_t)])
     for xv, yv in [(10, 3), (3, 10), (5, 5), (-4, 2), (2, -4)]:
         assert compiled(xv, yv) == evaluate(expr, {"x": xv, "y": yv})
+
+
+def test_typed_pointer_safety_and_return():
+    p = variable("p")
+    i = variable("i")
+
+    read_at = llvm_compile_ordered(p[i], [("p", pointer(int32_t)), ("i", int32_t)])
+    advance = llvm_compile_ordered(p.displ(i), [("p", pointer(int32_t)), ("i", int32_t)])
+
+    int_arr = ctypes.ARRAY(ctypes.c_int32, 3)(10, 20, 30)
+    dbl_arr = ctypes.ARRAY(ctypes.c_double, 3)(1.0, 2.0, 3.0)
+
+    # Valid typed arguments: array, pointer-to-scalar, pointer-to-array
+    assert read_at(int_arr, 1) == 20
+    assert read_at(ctypes.pointer(ctypes.c_int32(99)), 0) == 99
+    assert read_at(ctypes.pointer(int_arr), 2) == 30
+
+    # Returned pointer is typed ctypes.POINTER(c_int32) and directly indexable
+    shifted = advance(int_arr, 1)
+    assert isinstance(shifted, ctypes.POINTER(ctypes.c_int32))
+    assert shifted[0] == 20
+    assert shifted[1] == 30
+
+    # Mismatched pointer types are rejected at the Python call boundary
+    with pytest.raises(ctypes.ArgumentError):
+        read_at(dbl_arr, 0)
+    with pytest.raises(ctypes.ArgumentError):
+        read_at(ctypes.pointer(dbl_arr), 0)
+    with pytest.raises(ctypes.ArgumentError):
+        read_at(ctypes.pointer(ctypes.c_double(1.5)), 0)
+    with pytest.raises(ctypes.ArgumentError):
+        read_at(12345, 0)
