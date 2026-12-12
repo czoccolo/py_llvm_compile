@@ -24,15 +24,12 @@ import llvmlite.ir as ir
 
 from .ast import ASTType, ASTVisitor, TypeVisitor, expression, variable
 from .llvm_w import (
+    CompilationUnit,
     CompiledFunction,
     CompiledOrderedFunction,
     EnhancedBuilder,
+    LLVMContext,
     LLVMType,
-    llvm_compiled_funptr,
-    llvm_function,
-    llvm_get_or_insert_function,
-    llvm_opt_function,
-    llvm_remove_function,
     llvm_rt_value,
     llvm_type,
     llvm_type_apply,
@@ -172,7 +169,8 @@ def _reverse_args(fn: Callable[..., ir.Value]) -> Callable[..., ir.Value]:
     return lambda x, y, *rest: fn(y, x, *rest)
 
 
-def _llvm_compile(
+def _compile_ir_function(
+    unit: CompilationUnit,
     name: str,
     expr: expression,
     type_v: TypeDeductionVisitor,
@@ -191,37 +189,36 @@ def _llvm_compile(
     assert return_type is not None
     fsig = LLVMType.function(return_type, arg_types)
     key = f"{expr} {list(arg_names)}:{[str(t) for t in arg_types]}"
-    my_fun = llvm_function(fsig, name, key, internal=internal, unique=unique)
-    if len(my_fun.blocks) != 0:
+    my_fun, needs_body = unit.get_or_create_function(
+        fsig, name, key, internal=internal, unique=unique
+    )
+    if not needs_body:
         return my_fun
-    try:
-        for i, arg_name in enumerate(arg_names):
-            my_fun.args[i].name = arg_name
-        bb = my_fun.append_basic_block("entry")
-        builder = EnhancedBuilder.new(bb)
-        inherited_env = parent.env if isinstance(parent, CompileVisitor) else None
-        cv = CompileVisitor(my_fun, arg_names, type_v, builder, inherited_env=inherited_env)
-        if fix_var_name is not None:
-            cv.type_v.env[fix_var_name] = LLVMType.pointer(fsig)
-            cv.env[fix_var_name] = my_fun
-        res = expr._accept(cv)
-        builder.ret(res)
-        llvm_opt_function(my_fun)
-        return my_fun
-    except Exception:
-        llvm_remove_function(my_fun, key)
-        raise
+    for i, arg_name in enumerate(arg_names):
+        my_fun.args[i].name = arg_name
+    bb = my_fun.append_basic_block("entry")
+    builder = EnhancedBuilder.new(bb, unit)
+    inherited_env = parent.env if isinstance(parent, CompileVisitor) else None
+    cv = CompileVisitor(unit, my_fun, arg_names, type_v, builder, inherited_env=inherited_env)
+    if fix_var_name is not None:
+        cv.type_v.env[fix_var_name] = LLVMType.pointer(fsig)
+        cv.env[fix_var_name] = my_fun
+    res = expr._accept(cv)
+    builder.ret(res)
+    return my_fun
 
 
 class CompileVisitor(ASTVisitor[ir.Value]):
     def __init__(
         self,
+        unit: CompilationUnit,
         fun: ir.Function,
         arg_order: Sequence[str],
         type_v: TypeDeductionVisitor,
         builder: EnhancedBuilder,
         inherited_env: Mapping[str, ir.Value] | None = None,
     ) -> None:
+        self.unit = unit
         self.fun = fun
         self.env: dict[str, ir.Value] = {} if inherited_env is None else dict(inherited_env)
         self.env.update((name, fun.args[i]) for i, name in enumerate(arg_order))
@@ -340,7 +337,7 @@ class CompileVisitor(ASTVisitor[ir.Value]):
     ) -> ir.Function:
         ty = [ast2llvm_type(t) for t in param_types]
         fsig = LLVMType.function(ast2llvm_type(return_type), ty)
-        return llvm_get_or_insert_function(fsig, name)
+        return self.unit.get_or_insert_function(fsig, name)
 
     def visit_func(
         self,
@@ -351,7 +348,8 @@ class CompileVisitor(ASTVisitor[ir.Value]):
     ) -> ir.Function:
         ty = [ast2llvm_type(t) for t in param_types]
         param_names = [v.name() for v in params]
-        return _llvm_compile(
+        return _compile_ir_function(
+            self.unit,
             name,
             expr,
             self.type_v.new_scope(zip(param_names, ty, strict=True)),
@@ -369,7 +367,8 @@ class CompileVisitor(ASTVisitor[ir.Value]):
     ) -> ir.Function:
         ty = [ast2llvm_type(t) for t in param_types]
         param_names = [v.name() for v in params]
-        return _llvm_compile(
+        return _compile_ir_function(
+            self.unit,
             "lambda_$",
             expr,
             self.type_v.new_scope(zip(param_names, ty, strict=True)),
@@ -389,30 +388,67 @@ class CompileVisitor(ASTVisitor[ir.Value]):
         return self.builder.call(llvm_fun, coerced_args)
 
 
+class Compiler:
+    """Isolated LLVM ORC JIT compiler for py_llvm_compile expressions."""
+
+    def __init__(self, context: LLVMContext | None = None, opt_level: int = 2) -> None:
+        self.context = context if context is not None else LLVMContext(opt_level=opt_level)
+
+    @property
+    def last_ir(self) -> str | None:
+        return self.context.last_ir
+
+    def dump_ir(self) -> None:
+        self.context.dump_ir()
+
+    def compile(self, expr: expression, var_types: Mapping[str, ASTType]) -> CompiledFunction:
+        unit = self.context.new_unit()
+        vt = list(var_types.items())
+        arg_pack_t = [ast2llvm_type(t) for (_, t) in vt]
+        arg_order = [n for (n, _) in vt]
+        tv = TypeDeductionVisitor(dict(zip(arg_order, arg_pack_t, strict=True)))
+        rt = expr._accept(tv)
+        assert rt is not None
+        my_fun = _compile_ir_function(unit, "fun_$", expr, tv, arg_order, arg_pack_t, unique=True)
+        fn = self.context.compile_funptr(unit, my_fun)
+        return CompiledFunction(fn, my_fun, list(zip(arg_pack_t, arg_order, strict=True)), rt)
+
+    def compile_ordered(
+        self, expr: expression, var_types: Sequence[tuple[str, ASTType]]
+    ) -> CompiledOrderedFunction:
+        unit = self.context.new_unit()
+        arg_pack_t = [ast2llvm_type(t) for (_, t) in var_types]
+        arg_order = [n for (n, _) in var_types]
+        tv = TypeDeductionVisitor(dict(zip(arg_order, arg_pack_t, strict=True)))
+        rt = expr._accept(tv)
+        assert rt is not None
+        my_fun = _compile_ir_function(unit, "fun_$", expr, tv, arg_order, arg_pack_t, unique=True)
+        fn = self.context.compile_funptr(unit, my_fun)
+        return CompiledOrderedFunction(fn, my_fun, arg_pack_t, rt)
+
+    def compile_closed(self, expr: expression, name: str = "fun_$") -> Callable[..., Any]:
+        unit = self.context.new_unit()
+        tv = TypeDeductionVisitor({})
+        my_fun = _compile_ir_function(unit, name, expr, tv, [], [], unique=True)
+        return self.context.compile_funptr(unit, my_fun)
+
+
+_default_compiler = Compiler()
+
+
 def llvm_compile(expr: expression, var_types: Mapping[str, ASTType]) -> CompiledFunction:
-    vt = list(var_types.items())
-    arg_pack_t = [ast2llvm_type(t) for (_, t) in vt]
-    arg_order = [n for (n, _) in vt]
-    tv = TypeDeductionVisitor(dict(zip(arg_order, arg_pack_t, strict=True)))
-    rt = expr._accept(tv)
-    assert rt is not None
-    my_fun = _llvm_compile("fun_$", expr, tv, arg_order, arg_pack_t, unique=True)
-    return CompiledFunction(my_fun, list(zip(arg_pack_t, arg_order, strict=True)), rt)
+    return _default_compiler.compile(expr, var_types)
 
 
 def llvm_compile_ordered(
     expr: expression, var_types: Sequence[tuple[str, ASTType]]
 ) -> CompiledOrderedFunction:
-    arg_pack_t = [ast2llvm_type(t) for (_, t) in var_types]
-    arg_order = [n for (n, _) in var_types]
-    tv = TypeDeductionVisitor(dict(zip(arg_order, arg_pack_t, strict=True)))
-    rt = expr._accept(tv)
-    assert rt is not None
-    my_fun = _llvm_compile("fun_$", expr, tv, arg_order, arg_pack_t, unique=True)
-    return CompiledOrderedFunction(my_fun, arg_pack_t, rt)
+    return _default_compiler.compile_ordered(expr, var_types)
 
 
 def llvm_compile_closed(expr: expression, name: str = "fun_$") -> Callable[..., Any]:
-    tv = TypeDeductionVisitor({})
-    my_fun = _llvm_compile(name, expr, tv, [], [], unique=True)
-    return llvm_compiled_funptr(my_fun)
+    return _default_compiler.compile_closed(expr, name=name)
+
+
+def llvm_dump_module() -> None:
+    _default_compiler.dump_ir()

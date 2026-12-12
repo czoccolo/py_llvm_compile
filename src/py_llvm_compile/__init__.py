@@ -39,14 +39,16 @@ from .ast import (
     variable,
 )
 from .compile import (
+    Compiler,
     llvm_compile,
     llvm_compile_closed,
     llvm_compile_ordered,
+    llvm_dump_module,
 )
 from .llvm_w import (
     CompiledFunction,
     CompiledOrderedFunction,
-    llvm_dump_module,
+    LLVMContext,
 )
 
 __all__ = [
@@ -54,7 +56,9 @@ __all__ = [
     "ASTVisitor",
     "CompiledFunction",
     "CompiledOrderedFunction",
+    "Compiler",
     "EvalVisitor",
+    "LLVMContext",
     "TypeVisitor",
     "array",
     "binop",

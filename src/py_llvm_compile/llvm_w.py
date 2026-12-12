@@ -24,6 +24,11 @@ from typing import Any
 import llvmlite.binding as llvm
 import llvmlite.ir as ir
 
+llvm.initialize_native_target()
+llvm.initialize_native_asmprinter()
+
+_struct_ctypes_cache: dict[tuple[ir.Type, ...], type[ctypes.Structure]] = {}
+
 
 class LLVMType:
     @staticmethod
@@ -59,121 +64,184 @@ class LLVMType:
         return ir.FunctionType(return_type, arg_types)
 
 
-llvm.initialize_native_target()
-llvm.initialize_native_asmprinter()
+class CompilationUnit:
+    """A single self-contained IR module to be optimized and linked into LLJIT."""
 
-_target = llvm.Target.from_default_triple()
-_target_machine = _target.create_target_machine()
+    def __init__(self, context: LLVMContext, name: str) -> None:
+        self.context = context
+        self.module = ir.Module(name=name)
+        self.module.triple = llvm.get_default_triple()
+        self.module.data_layout = str(context.target_machine.target_data)
+        self._constant_cache: dict[str, ir.GlobalVariable] = {}
+        self._function_cache: dict[str, ir.Function] = {}
+        self.dep_libs: set[str] = set()
+        self.new_exports: list[tuple[str, ir.FunctionType, str]] = []
 
-_llvm_module = ir.Module(name="llvm_module")
-_llvm_module.triple = llvm.get_default_triple()
-_llvm_module.data_layout = str(_target_machine.target_data)
+    def intrinsic(self, which: str, *types: ir.Type) -> ir.Function:
+        return self.module.declare_intrinsic(which, list(types))
 
-_constant_cache: dict[str, ir.GlobalVariable] = {}
-_function_cache: dict[str, ir.Function] = {}
-_struct_ctypes_cache: dict[tuple[ir.Type, ...], type[ctypes.Structure]] = {}
-_engines: list[llvm.ExecutionEngine] = []
-_last_optimized_ir: str | None = None
+    def create_global_constant(self, llvm_v: ir.Constant) -> ir.GlobalVariable:
+        key = str(llvm_v)
+        if key in self._constant_cache:
+            return self._constant_cache[key]
+        name = self.module.get_unique_name("const_$")
+        var = ir.GlobalVariable(self.module, llvm_v.type, name=name)
+        var.initializer = llvm_v
+        var.global_constant = True
+        var.linkage = "internal"
+        self._constant_cache[key] = var
+        return var
 
+    def add_function(self, sig: ir.FunctionType, name: str) -> ir.Function:
+        return ir.Function(self.module, sig, name=name)
 
-def llvm_intrinsic(which: str, *types: ir.Type) -> ir.Function:
-    return _llvm_module.declare_intrinsic(which, list(types))
-
-
-def llvm_create_global_constant(llvm_v: ir.Constant) -> ir.GlobalVariable:
-    key = str(llvm_v)
-    if key in _constant_cache:
-        return _constant_cache[key]
-    name = _llvm_module.get_unique_name("const_$")
-    var = ir.GlobalVariable(_llvm_module, llvm_v.type, name=name)
-    var.initializer = llvm_v
-    var.global_constant = True
-    var.linkage = "internal"
-    _constant_cache[key] = var
-    return var
-
-
-def llvm_add_function(sig: ir.FunctionType, name: str) -> ir.Function:
-    return ir.Function(_llvm_module, sig, name=name)
-
-
-def llvm_get_function(sig: ir.FunctionType, name: str) -> ir.Function | None:
-    fun = _llvm_module.globals.get(name)
-    if fun is None:
-        return None
-    if not isinstance(fun, ir.Function) or sig != llvm_type_fun(fun.type):
-        raise TypeError(f"Wrong signature for function {name}")
-    return fun
-
-
-def llvm_get_or_insert_function(sig: ir.FunctionType, name: str) -> ir.Function:
-    fun = llvm_get_function(sig, name)
-    if fun is not None:
-        return fun
-    return llvm_add_function(sig, name)
-
-
-def llvm_function(
-    sig: ir.FunctionType,
-    name: str,
-    key: str,
-    internal: bool = False,
-    unique: bool = False,
-) -> ir.Function:
-    if key in _function_cache:
-        return _function_cache[key]
-    if internal or unique:
-        unique_name = _llvm_module.get_unique_name(name)
-        fun = llvm_add_function(sig, unique_name)
-        if internal:
-            fun.linkage = "internal"
-    else:
-        fun = llvm_get_function(sig, name)
+    def get_function(self, sig: ir.FunctionType, name: str) -> ir.Function | None:
+        fun = self.module.globals.get(name)
         if fun is None:
-            fun = llvm_add_function(sig, name)
-    _function_cache[key] = fun
-    return fun
+            return None
+        if not isinstance(fun, ir.Function) or sig != llvm_type_fun(fun.type):
+            raise TypeError(f"Wrong signature for function {name}")
+        return fun
+
+    def get_or_insert_function(self, sig: ir.FunctionType, name: str) -> ir.Function:
+        fun = self.get_function(sig, name)
+        if fun is not None:
+            return fun
+        existing = self.context.exported_functions.get(name)
+        if existing is not None:
+            prev_sig, _prev_key, lib_name = existing
+            if sig != prev_sig:
+                raise TypeError(f"Wrong signature for function {name}")
+            self.dep_libs.add(lib_name)
+        return self.add_function(sig, name)
+
+    def get_or_create_function(
+        self,
+        sig: ir.FunctionType,
+        name: str,
+        key: str,
+        internal: bool = False,
+        unique: bool = False,
+    ) -> tuple[ir.Function, bool]:
+        """Return (ir.Function, needs_body) for a function in this unit."""
+        if key in self._function_cache:
+            return self._function_cache[key], False
+        if internal or unique:
+            unique_name = self.module.get_unique_name(name)
+            fun = self.add_function(sig, unique_name)
+            if internal:
+                fun.linkage = "internal"
+            self._function_cache[key] = fun
+            return fun, True
+
+        # Named external function: reuse from an earlier linked library if identical
+        existing = self.context.exported_functions.get(name)
+        if existing is not None:
+            prev_sig, prev_key, lib_name = existing
+            if sig != prev_sig:
+                raise TypeError(f"Wrong signature for function {name}")
+            if prev_key == key:
+                self.dep_libs.add(lib_name)
+                fun = self.get_function(sig, name)
+                if fun is None:
+                    fun = self.add_function(sig, name)
+                self._function_cache[key] = fun
+                return fun, False
+
+        fun = self.get_function(sig, name)
+        if fun is None:
+            fun = self.add_function(sig, name)
+        self._function_cache[key] = fun
+        self.new_exports.append((name, sig, key))
+        return fun, len(fun.blocks) == 0
 
 
-def llvm_remove_function(fun: ir.Function, key: str | None = None) -> None:
-    _llvm_module.globals.pop(fun.name, None)
-    if key is not None and _function_cache.get(key) is fun:
-        _function_cache.pop(key, None)
+class LLVMContext:
+    """Owns an ORC LLJIT instance and tracks incrementally linked libraries."""
 
+    def __init__(self, opt_level: int = 2) -> None:
+        self.opt_level = opt_level
+        self._target = llvm.Target.from_default_triple()
+        self.target_machine = self._target.create_target_machine()
+        self._jit = llvm.create_lljit_compiler(self.target_machine)
+        self._lib_counter = 0
+        self.exported_functions: dict[str, tuple[ir.FunctionType, str, str]] = {}
+        self._trackers: list[llvm.ResourceTracker] = []
+        self.last_ir: str | None = None
 
-def llvm_opt_function(fun: ir.Function) -> None:
-    # Module-level optimization is applied during JIT compilation via LLVM's
-    # new pass manager pipeline.
-    pass
+    def new_unit(self) -> CompilationUnit:
+        return CompilationUnit(self, f"unit_{self._lib_counter}")
 
+    def dump_ir(self) -> None:
+        if self.last_ir is not None:
+            print(self.last_ir)
 
-def _jit_compile_function(llvm_fun: ir.Function) -> int:
-    global _last_optimized_ir
-    llvm_mod = llvm.parse_assembly(str(_llvm_module))
-    llvm_mod.verify()
+    def _optimize(self, ir_str: str) -> str:
+        llvm_mod = llvm.parse_assembly(ir_str)
+        llvm_mod.verify()
+        if self.opt_level > 0:
+            pto = llvm.create_pipeline_tuning_options(speed_level=self.opt_level)
+            pb = llvm.create_pass_builder(self.target_machine, pto)
+            mpm = pb.getModulePassManager()
+            mpm.run(llvm_mod, pb)
+        return str(llvm_mod)
 
-    pto = llvm.create_pipeline_tuning_options(speed_level=2)
-    pb = llvm.create_pass_builder(_target_machine, pto)
-    mpm = pb.getModulePassManager()
-    mpm.run(llvm_mod, pb)
+    def link_unit(
+        self, unit: CompilationUnit, entry_fun: ir.Function
+    ) -> tuple[int, llvm.ResourceTracker]:
+        opt_ir = self._optimize(str(unit.module))
+        self.last_ir = opt_ir
 
-    _last_optimized_ir = str(llvm_mod)
+        lib_name = f"lib_{self._lib_counter}"
+        self._lib_counter += 1
 
-    ee = llvm.create_mcjit_compiler(llvm_mod, _target_machine)
-    ee.finalize_object()
-    _engines.append(ee)
+        builder = llvm.JITLibraryBuilder().add_ir(opt_ir)
+        for dep in sorted(unit.dep_libs):
+            builder.add_jit_library(dep)
+        builder.add_current_process()
 
-    addr = ee.get_function_address(llvm_fun.name)
-    if addr == 0:
-        raise RuntimeError(f"Failed to resolve JIT address for function {llvm_fun.name!r}")
-    return addr
+        builder.export_symbol(entry_fun.name)
+        for exp_name, _sig, _key in unit.new_exports:
+            builder.export_symbol(exp_name)
 
+        tracker = builder.link(self._jit, lib_name)
+        self._trackers.append(tracker)
 
-def llvm_dump_module() -> None:
-    if _last_optimized_ir is not None:
-        print(_last_optimized_ir)
-    else:
-        print(_llvm_module)
+        for exp_name, sig, key in unit.new_exports:
+            self.exported_functions[exp_name] = (sig, key, lib_name)
+
+        addr = tracker[entry_fun.name]
+        if addr == 0:
+            raise RuntimeError(f"Failed to resolve JIT address for function {entry_fun.name!r}")
+        return addr, tracker
+
+    def compile_funptr(self, unit: CompilationUnit, llvm_fun: ir.Function) -> Callable[..., Any]:
+        fn_ty = llvm_type_fun(llvm_fun.type)
+        if isinstance(fn_ty.return_type, ir.LiteralStructType):
+            tramp = _make_struct_trampoline(unit, llvm_fun)
+            addr, tracker = self.link_unit(unit, tramp)
+            struct_cls = ctypes_type(fn_ty.return_type)
+            cproto = ctypes.CFUNCTYPE(
+                None,
+                *(ctypes_type(t) for t in fn_ty.args),
+                ctypes.POINTER(struct_cls),
+            )
+            cfunc = cproto(addr)
+            arg_types = tuple(fn_ty.args)
+            ret_type = fn_ty.return_type
+            keepalive = (self, tracker)
+
+            def struct_wrapper(*args: Any) -> Any:
+                cargs = [_to_ctypes_arg(t, a) for t, a in zip(arg_types, args, strict=True)]
+                out = struct_cls()
+                cfunc(*cargs, ctypes.byref(out))
+                return _from_ctypes_result(ret_type, out, keepalive=keepalive)
+
+            struct_wrapper._jit_keepalive = keepalive  # type: ignore[attr-defined]
+            return struct_wrapper
+
+        addr, tracker = self.link_unit(unit, llvm_fun)
+        return llvm_funptr(fn_ty, addr, keepalive=(self, tracker))
 
 
 def llvm_type(py_t: type[Any], py_v: Any = None) -> ir.Type:
@@ -310,14 +378,14 @@ def _to_ctypes_arg(llvm_t: ir.Type, py_v: Any) -> Any:
     return py_v
 
 
-def _from_ctypes_result(llvm_t: ir.Type, res: Any) -> Any:
+def _from_ctypes_result(llvm_t: ir.Type, res: Any, keepalive: Any = None) -> Any:
     if llvm_t == LLVMType.pointer(LLVMType.int(8)):
         if isinstance(res, bytes):
             return res.decode("utf-8")
         return res
     if isinstance(llvm_t, ir.LiteralStructType):
         return tuple(
-            _from_ctypes_result(el_t, getattr(res, f"f{i}"))
+            _from_ctypes_result(el_t, getattr(res, f"f{i}"), keepalive=keepalive)
             for i, el_t in enumerate(llvm_t.elements)
         )
     if llvm_is_pointer(llvm_t):
@@ -325,7 +393,7 @@ def _from_ctypes_result(llvm_t: ir.Type, res: Any) -> Any:
             rt = llvm_type_fun(llvm_t)
         except TypeError:
             return res
-        return llvm_funptr(rt, res)
+        return llvm_funptr(rt, res, keepalive=keepalive)
     return res
 
 
@@ -341,7 +409,7 @@ def llvm_rt_value(llvm_t: ir.Type, py_v: Any) -> ir.Constant:
     raise NotImplementedError()
 
 
-def llvm_funptr(llvm_t: ir.FunctionType, ptr: int) -> Callable[..., Any]:
+def llvm_funptr(llvm_t: ir.FunctionType, ptr: int, keepalive: Any = None) -> Callable[..., Any]:
     cproto = ctypes.CFUNCTYPE(
         ctypes_type(llvm_t.return_type),
         *(ctypes_type(t) for t in llvm_t.args),
@@ -353,15 +421,34 @@ def llvm_funptr(llvm_t: ir.FunctionType, ptr: int) -> Callable[..., Any]:
     def wrapper(*args: Any) -> Any:
         cargs = [_to_ctypes_arg(t, a) for t, a in zip(arg_types, args, strict=True)]
         res = cfunc(*cargs)
-        return _from_ctypes_result(ret_type, res)
+        return _from_ctypes_result(ret_type, res, keepalive=keepalive)
 
+    wrapper._jit_keepalive = keepalive  # type: ignore[attr-defined]
     return wrapper
 
 
+def _make_struct_trampoline(unit: CompilationUnit, llvm_fun: ir.Function) -> ir.Function:
+    fn_ty = llvm_type_fun(llvm_fun.type)
+    ret_ty = fn_ty.return_type
+    tramp_ty = LLVMType.function(LLVMType.void(), [*fn_ty.args, LLVMType.pointer(ret_ty)])
+    tramp_name = unit.module.get_unique_name(f"{llvm_fun.name}__sret")
+    tramp = unit.add_function(tramp_ty, tramp_name)
+    bb = tramp.append_basic_block("entry")
+    builder = ir.IRBuilder(bb)
+    res = builder.call(llvm_fun, list(tramp.args[:-1]))
+    builder.store(res, tramp.args[-1])
+    builder.ret_void()
+    return tramp
+
+
 class EnhancedBuilder(ir.IRBuilder):
+    def __init__(self, basic_block: ir.Block, unit: CompilationUnit) -> None:
+        super().__init__(basic_block)
+        self._unit = unit
+
     @staticmethod
-    def new(basic_block: ir.Block) -> EnhancedBuilder:
-        return EnhancedBuilder(basic_block)
+    def new(basic_block: ir.Block, unit: CompilationUnit) -> EnhancedBuilder:
+        return EnhancedBuilder(basic_block, unit)
 
     def coerce(self, llvm_t: ir.Type, llvm_v: ir.Value, name: str = "") -> ir.Value:
         if llvm_t == llvm_v.type:
@@ -387,7 +474,7 @@ class EnhancedBuilder(ir.IRBuilder):
             return llvm_v
         if isinstance(llvm_t, ir.PointerType) and isinstance(llvm_v.type, ir.ArrayType):
             if isinstance(llvm_v, ir.Constant):
-                llvm_v = llvm_create_global_constant(llvm_v)
+                llvm_v = self._unit.create_global_constant(llvm_v)
             zero = llvm_rt_value(LLVMType.int(32), 0)
             return self.gep(llvm_v, [zero, zero], name=name)
         raise TypeError(f"Cannot convert {llvm_v.type} to {llvm_t}")
@@ -455,7 +542,7 @@ class EnhancedBuilder(ir.IRBuilder):
             return self.select(adjust, self.sub(q, one), q, name=name)
         if llvm_is_number(ty):
             q = self.fdiv(llvm_v1, llvm_v2, name=f"{name}.fdiv")
-            floor_intr = llvm_intrinsic("llvm.floor", ty)
+            floor_intr = self._unit.intrinsic("llvm.floor", ty)
             return self.call(floor_intr, (q,), name=name)
         raise NotImplementedError()
 
@@ -494,21 +581,22 @@ class EnhancedBuilder(ir.IRBuilder):
         raise NotImplementedError()
 
     def pow(self, llvm_v1: ir.Value, llvm_v2: ir.Value, name: str = "") -> ir.Value:
-        pow_intr = llvm_intrinsic("llvm.pow", llvm_v1.type)
+        pow_intr = self._unit.intrinsic("llvm.pow", llvm_v1.type)
         return self.call(pow_intr, (llvm_v1, llvm_v2), name=name)
 
 
 class CompiledFunction:
     def __init__(
         self,
+        fn: Callable[..., Any],
         llvm_fun: ir.Function,
         arg_types: Iterable[tuple[ir.Type, str]],
         return_type: ir.Type,
     ) -> None:
+        self._fn = fn
         self.llvm_fun = llvm_fun
         self.arg_t = list(arg_types)
         self.return_t = return_type
-        self._fn = llvm_compiled_funptr(llvm_fun)
 
     def __call__(self, **args: Any) -> Any:
         ordered_args = [args[name] for (_, name) in self.arg_t]
@@ -518,55 +606,15 @@ class CompiledFunction:
 class CompiledOrderedFunction:
     def __init__(
         self,
+        fn: Callable[..., Any],
         llvm_fun: ir.Function,
         arg_types: Iterable[ir.Type],
         return_type: ir.Type,
     ) -> None:
+        self._fn = fn
         self.llvm_fun = llvm_fun
         self.arg_t = list(arg_types)
         self.return_t = return_type
-        self._fn = llvm_compiled_funptr(llvm_fun)
 
     def __call__(self, *args: Any) -> Any:
         return self._fn(*args)
-
-
-def _make_struct_trampoline(llvm_fun: ir.Function) -> ir.Function:
-    fn_ty = llvm_type_fun(llvm_fun.type)
-    ret_ty = fn_ty.return_type
-    tramp_ty = LLVMType.function(LLVMType.void(), [*fn_ty.args, LLVMType.pointer(ret_ty)])
-    tramp_name = _llvm_module.get_unique_name(f"{llvm_fun.name}__sret")
-    tramp = llvm_add_function(tramp_ty, tramp_name)
-    bb = tramp.append_basic_block("entry")
-    builder = ir.IRBuilder(bb)
-    res = builder.call(llvm_fun, list(tramp.args[:-1]))
-    builder.store(res, tramp.args[-1])
-    builder.ret_void()
-    return tramp
-
-
-def llvm_compiled_funptr(llvm_fun: ir.Function) -> Callable[..., Any]:
-    fn_ty = llvm_type_fun(llvm_fun.type)
-    if isinstance(fn_ty.return_type, ir.LiteralStructType):
-        tramp = _make_struct_trampoline(llvm_fun)
-        addr = _jit_compile_function(tramp)
-        struct_cls = ctypes_type(fn_ty.return_type)
-        cproto = ctypes.CFUNCTYPE(
-            None,
-            *(ctypes_type(t) for t in fn_ty.args),
-            ctypes.POINTER(struct_cls),
-        )
-        cfunc = cproto(addr)
-        arg_types = tuple(fn_ty.args)
-        ret_type = fn_ty.return_type
-
-        def wrapper(*args: Any) -> Any:
-            cargs = [_to_ctypes_arg(t, a) for t, a in zip(arg_types, args, strict=True)]
-            out = struct_cls()
-            cfunc(*cargs, ctypes.byref(out))
-            return _from_ctypes_result(ret_type, out)
-
-        return wrapper
-
-    addr = _jit_compile_function(llvm_fun)
-    return llvm_funptr(fn_ty, addr)

@@ -1,9 +1,11 @@
 import ctypes
+import gc
 import math
 
 import pytest
 
 from py_llvm_compile import (
+    Compiler,
     bool_t,
     box,
     condition,
@@ -296,3 +298,32 @@ def test_typed_pointer_safety_and_return():
         read_at(ctypes.pointer(ctypes.c_double(1.5)), 0)
     with pytest.raises(ctypes.ArgumentError):
         read_at(12345, 0)
+
+
+def test_compiler_isolation_and_incremental_linking():
+    x = variable("x")
+
+    # Two independent Compiler instances can define the same function name with different signatures
+    c1 = Compiler()
+    c2 = Compiler()
+
+    f_int = function("shared_name", [x], [int32_t], x + 10)
+    f_dbl = function("shared_name", [x], [double_t], x * 2.5)
+
+    assert c1.compile_ordered(f_int(x), [("x", int32_t)])(5) == 15
+    assert c2.compile_ordered(f_dbl(x), [("x", double_t)])(4.0) == pytest.approx(10.0)
+
+    # Incremental cross-library call within c1: call previously defined shared_name via extern
+    ext_int = extern("shared_name", int32_t, [int32_t])
+    caller = c1.compile_ordered(ext_int(x) * 3, [("x", int32_t)])
+    assert caller(5) == 45
+
+    # Signature mismatch against previously exported function in same Compiler raises TypeError
+    bad_ext = extern("shared_name", double_t, [double_t])
+    with pytest.raises(TypeError, match="Wrong signature"):
+        c1.compile_ordered(bad_ext(x), [("x", double_t)])
+
+    # Compiled callable keeps its LLJIT / ResourceTracker alive even after Compiler is deleted
+    del c1
+    gc.collect()
+    assert caller(7) == 51
