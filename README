@@ -1,9 +1,21 @@
 py_llvm_compile is a small experiment to allow defining and invoking
-native functions in python.
+native functions in Python using LLVM.
 
-In order to use it, you should have a developer setup of LLVM
-(download sources for LLVM 3.1 from llvm.org, compile and install) and
-llvmpy (http://www.llvmpy.org/).
+Requirements
+------------
+- Python 3.10+
+- llvmlite (bundles LLVM; no separate LLVM installation required)
 
-This package currently has no documentation, but the few examples
-(provided as tests) in the code.
+Setup
+-----
+With uv:
+
+    uv sync
+
+Running the examples
+--------------------
+This package currently has no documentation beyond the examples
+(provided as tests) in the code:
+
+    .venv/bin/python -m py_llvm_compile.ast
+    .venv/bin/python -m py_llvm_compile.compile

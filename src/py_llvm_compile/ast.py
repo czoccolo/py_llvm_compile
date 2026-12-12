@@ -15,9 +15,7 @@
 # You should have received a copy of the GNU General Public License
 # along with py_llvm_compile.  If not, see <http://www.gnu.org/licenses/>.
 
-from __future__ import division
-
-class expression(object):
+class expression:
     @staticmethod
     def _loadbinops():
         binops=('add','and','div','divmod','floordiv','lshift','mod','mul','or','pow','radd','rand','rdiv','rdivmod','rfloordiv','rlshift','rmod','rmul','ror','rpow','rrshift','rshift','rsub','rtruediv','rxor','sub','truediv','xor','getitem')
@@ -29,8 +27,6 @@ class expression(object):
         unops=('abs','invert','neg','pos')
         for i in unops:
             setattr(expression,'__'+i+'__',lambda s,ii=i:unaryop(ii,s))
-    def __coerce__(self,other):
-        return (self,box(other))
     def __call__(self,*arg):
         return callexpr(self,arg)
     def __str__(self):
@@ -130,7 +126,7 @@ class extern(expression):
 class function(expression):
     def __init__(self, name, vars, types, expr):
         self.__name      = name
-        self.__var_types = zip(vars,types)
+        self.__var_types = list(zip(vars,types))
         self.__vars      = vars
         self.__types     = types
         self.__expr      = expr
@@ -141,7 +137,7 @@ class function(expression):
 
 class lamb(expression):
     def __init__(self, vars, types, expr):
-        self.__var_types = zip(vars,types)
+        self.__var_types = list(zip(vars,types))
         self.__vars      = vars
         self.__types     = types
         self.__expr      = expr
@@ -184,7 +180,7 @@ class visitor(object):
         pass
     def visitFunc(self,name,vars,types,expr):
         pass
-    def visitLambda(self,vars,types,expr):
+    def visitLambda(self,vars,types,expr,fixVarName=None):
         pass
     def visitCall(self,fun,args):
         pass
@@ -210,7 +206,7 @@ class eval_visitor(visitor):
         return self.ops[op](l._accept(self),r._accept(self))
     def visitIf(self,cond,left,right):
         return left._accept(self) if cond._accept(self) else right._accept(self)
-    def visitLambda(self,vars,types,expr):
+    def visitLambda(self,vars,types,expr,fixVarName=None):
         vars=[v.name() for v in vars]
         return (lambda ev=self,v=vars,ty=types,ex=expr:lambda *args: ex._accept(ev.new_scope(zip(v,(t(a) for (t,a) in zip(ty,args))))))()
     def visitExtern(self,name,rt,types):
@@ -327,7 +323,7 @@ class array(type):
         self.element=element
         self.len=l
     def __str__(self):
-        return str(self.element)+'['+str(self.len)+'+'
+        return str(self.element)+'['+str(self.len)+']'
     def _accept(self,v):
         return v.array(self.element,self.len)
 
@@ -354,13 +350,16 @@ def _test():
     y=variable('y')
     f=variable('f')
     e=condition(x,on_true=1+x,on_false=x+2)
-    print e
+    print(e)
     v={'x':0}
-    print eval(e,v)
-    print eval(f(x,y),{'f':lambda z,w:z+w,'x':1,'y':2})
+    print(eval(e,v))
+    print(eval(f(x,y),{'f':lambda z,w:z+w,'x':1,'y':2}))
     
     e=fix(f,lamb([x],[int32_t],condition(x>0,x*f(x-1),1)))
-    print e(y)
+    print(e(y))
     e=function('z',[x,y],[int32_t,int32_t],x+y)
-    print e(1,2)+extern('z',int32_t,[int32_t,int32_t])(2,3)
-    print eval(e(1,2)+extern('z',int32_t,[int32_t,int32_t])(2,3),{'y':7})
+    print(e(1,2)+extern('z',int32_t,[int32_t,int32_t])(2,3))
+    print(eval(e(1,2)+extern('z',int32_t,[int32_t,int32_t])(2,3),{'y':7}))
+
+if __name__ == '__main__':
+    _test()

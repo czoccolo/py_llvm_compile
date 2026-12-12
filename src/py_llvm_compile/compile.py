@@ -15,8 +15,8 @@
 # You should have received a copy of the GNU General Public License
 # along with py_llvm_compile.  If not, see <http://www.gnu.org/licenses/>.
 
-from llvm_w import *
-from ast import *
+from .llvm_w import *
+from .ast import *
 
 class ast2llvm_type_visitor(type_visitor):
     def integer(self,bits): return Type.int(bits)
@@ -88,24 +88,26 @@ class type_deduction_visitor(visitor):
             return ty
         return llvm_type_apply(ty,*(i._accept(self) for i in args))
 
-def _ra(f): lambda x,y,*o:f(y,x,*o)
+def _vname(v): return getattr(v, 'name', '')
+def _ra(f): return lambda x,y,*o:f(y,x,*o)
 def _ni(*o): raise NotImplementedError()
 
 def _llvm_compile(name,expr,type_v,args,types,
                   rt=None,
                   fixVarName=None,
                   internal=False,
+                  unique=False,
                   parent=None):
     if fixVarName!=None:
         type_v = type_v.new_scope([(fixVarName,None)])
     if rt==None:
         rt=expr._accept(type_v)
     fsig=Type.function(rt,types)
-    my_fun=llvm_function(fsig,name,str(expr)+' '+str(args)+':'+str([str(t) for t in types]), internal)
-    if(my_fun.basic_block_count!=0):
+    my_fun=llvm_function(fsig,name,str(expr)+' '+str(args)+':'+str([str(t) for t in types]), internal=internal, unique=unique)
+    if len(my_fun.blocks)!=0:
         return my_fun
     for (i,n) in enumerate(args):
-        my_fun.args[i]=n
+        my_fun.args[i].name=n
     bb=my_fun.append_basic_block('entry')
     builder=enhanced_builder.new(bb)
     inh_vars=None
@@ -182,37 +184,37 @@ class compile_visitor(visitor):
             else:
                 dest_type=type_2_op(op,l._accept(tv),r._accept(tv))
             l_=l._accept(self)
-            l_=self.builder.coerce(dest_type,l_,'('+str(dest_type)+')'+l_.name)
+            l_=self.builder.coerce(dest_type,l_,'('+str(dest_type)+')'+_vname(l_))
             r_=r._accept(self)
-            r_=self.builder.coerce(dest_type,r_,'('+str(dest_type)+')'+r_.name)
+            r_=self.builder.coerce(dest_type,r_,'('+str(dest_type)+')'+_vname(r_))
             return self.binops[op](l_,r_,'$'+op)
         if op in ('getitem','displ'):
             tv=self.type_v
             dest_type=type_2_op(op,l._accept(tv),r._accept(tv))
             l_=l._accept(self)
             r_=r._accept(self)
-            r_=self.builder.coerce(Type.int(),r_,'(int)'+r_.name)
-            a_=self.builder.gep(l_,(r_,),'address')
-            return self.builder.load(a_,'value') if op=='getitem' else a_
+            r_=self.builder.coerce(Type.int(),r_,'(int)'+_vname(r_))
+            a_=self.builder.gep(l_,(r_,),name='address')
+            return self.builder.load(a_,name='value') if op=='getitem' else a_
         raise NotImplementedError()
 
     def visitIf(self,cond,left,right):
         dest_type=llvm_type_promote(left._accept(self.type_v),right._accept(self.type_v))
         res=cond._accept(self)
-        res=self.builder.coerce(Type.int(1),res,'(bool)'+res.name)
+        res=self.builder.coerce(Type.int(1),res,'(bool)'+_vname(res))
         then_br = self.fun.append_basic_block('cond_true')
         else_br = self.fun.append_basic_block('cond_false')
         merge_bl = self.fun.append_basic_block('merge')
         self.builder.cbranch(res, then_br, else_br)
         self.builder.position_at_end(then_br)
         l_=left._accept(self)
-        l_=self.builder.coerce(dest_type,l_,'('+str(dest_type)+')'+l_.name)
+        l_=self.builder.coerce(dest_type,l_,'('+str(dest_type)+')'+_vname(l_))
         self.builder.branch(merge_bl)
         then_br=self.builder.block
 
         self.builder.position_at_end(else_br)
         r_=right._accept(self)
-        r_=self.builder.coerce(dest_type,r_,'('+str(dest_type)+')'+r_.name)
+        r_=self.builder.coerce(dest_type,r_,'('+str(dest_type)+')'+_vname(r_))
         self.builder.branch(merge_bl)
         else_br=self.builder.block
 
@@ -249,14 +251,14 @@ class compile_visitor(visitor):
         return self.builder.call(llvm_fun,a)
 
 def llvm_compile(expr, var_types):
-    vt=[i for i in var_types.iteritems()]
+    vt=list(var_types.items())
     arg_pack_t=[ast2llvm_type(t) for (n,t) in vt]
     arg_order=[n for (n,t) in vt]
     tv=type_deduction_visitor( dict( zip(arg_order,arg_pack_t) ) )
     rt=expr._accept(tv)
     fun_name='fun_$'
-    my_fun=_llvm_compile(fun_name, expr, tv, arg_order, arg_pack_t, internal=True)
-    return llvm_compiled_fun(my_fun, zip(arg_pack_t,arg_order), rt)
+    my_fun=_llvm_compile(fun_name, expr, tv, arg_order, arg_pack_t, unique=True)
+    return llvm_compiled_fun(my_fun, list(zip(arg_pack_t,arg_order)), rt)
 
 def llvm_compile_ordered(expr, var_types):
     arg_pack_t=[ast2llvm_type(t) for (n,t) in var_types]
@@ -264,71 +266,71 @@ def llvm_compile_ordered(expr, var_types):
     tv=type_deduction_visitor( dict( zip(arg_order,arg_pack_t) ) )
     rt=expr._accept(tv)
     fun_name='fun_$'
-    my_fun=_llvm_compile(fun_name, expr, tv, arg_order, arg_pack_t, internal=True)
+    my_fun=_llvm_compile(fun_name, expr, tv, arg_order, arg_pack_t, unique=True)
     return llvm_compiled_ordered_fun(my_fun, arg_pack_t, rt)
 
 def llvm_compile_closed(expr,name='fun_$'):
     tv=type_deduction_visitor(dict())
     rt=expr._accept(tv)
-    my_fun=_llvm_compile(name, expr, tv, [], [], internal=True)
+    my_fun=_llvm_compile(name, expr, tv, [], [], unique=True)
     return llvm_compiled_funptr(my_fun)
 
 def _test0():
     x=variable('x')
     e=condition(x,1+x,x**2)
-    print e
+    print(e)
     v={'x':int32_t}
     compiled=llvm_compile(e,v)
     llvm_dump_module()
-    print compiled(x=2)
+    print(compiled(x=2))
 
 def _test0_1():
     x=variable('x')
     e=condition(x,1+x,x**2)
     compiled=llvm_compile_ordered(e,[('x',int32_t)])
     llvm_dump_module()
-    print compiled(2)
+    print(compiled(2))
 
 def _test1():
     x=variable('x')
     f=variable('f')
     fact=extern('fact',int32_t,[int32_t])
-    print fact
+    print(fact)
     fact=function('fact',[x],[int32_t],condition(x>0,x*fact(x-1),1))
-    print fact
+    print(fact)
     compiled=llvm_compile(fact(10),{})
     llvm_dump_module()
-    print compiled()
+    print(compiled())
 
 def _test1_0():
     x=variable('x')
     f=variable('f')
     fact=extern('fact',int32_t,[int32_t])
-    print fact
+    print(fact)
     fact=function('fact',[x],[int32_t],condition(x>0,x*fact(x-1),1))
-    print fact
+    print(fact)
     compiled=llvm_compile_closed(fact(10),"z10")
     llvm_dump_module()
-    print compiled
-    print compiled()
+    print(compiled)
+    print(compiled())
 
 def _test1_1():
     x=variable('x')
     f=variable('f')
     fact=fix(f,lamb([x],[int32_t],condition(x>0,x*f(x-1),1)))
-    print fact
+    print(fact)
     compiled=llvm_compile(fact(10),{})
     llvm_dump_module()
-    print compiled()
+    print(compiled())
 
 def _test1_2():
     x=variable('x')
     f=variable('f')
     fact=fix(f,lamb([x],[int32_t],condition(x>0,x*f(x-1),1)))
-    print fact
+    print(fact)
     compiled=llvm_compile_ordered(fact(x),[('x',int32_t)])
     llvm_dump_module()
-    print compiled(10)
+    print(compiled(10))
 
 def _test2():
     x=variable('x')
@@ -338,7 +340,7 @@ def _test2():
     sin=extern('sin',double_t,[double_t])
     compiled=llvm_compile(cos(x)**2+sin(x)**2,{'x':double_t})
     llvm_dump_module()
-    print compiled(x=0.5)
+    print(compiled(x=0.5))
 
 def _test2_1():
     x=variable('x')
@@ -348,7 +350,7 @@ def _test2_1():
     sin=extern('sin',double_t,[double_t])
     compiled=llvm_compile_ordered(cos(x)**2+sin(x)**2,[('x',double_t)])
     llvm_dump_module()
-    print compiled(0.5)
+    print(compiled(0.5))
     
 def _test3():
     system=extern('system',int32_t,[cstring])
@@ -384,7 +386,7 @@ def _test5():
     y=variable('y')
     call=llvm_compile(strchr(x,y),{'x':cstring,'y':int32_t})
     llvm_dump_module()
-    print call(x='echo 1',y=ord('1'))
+    print(call(x='echo 1',y=ord('1')))
 
 def _test5_1():
     strchr=extern('strchr',cstring,[cstring,int32_t])
@@ -392,7 +394,7 @@ def _test5_1():
     y=variable('y')
     call=llvm_compile_ordered(strchr(x,y),[('x',cstring),('y',int32_t)])
     llvm_dump_module()
-    print call('echo 1',ord('1'))
+    print(call('echo 1',ord('1')))
 
 def _test6():
     system=extern('system',int32_t,[cstring])
@@ -406,7 +408,7 @@ def _test7():
                  [],
                  box(1))
     t=llvm_compile(one(),{})
-    print t() # generates code
+    print(t()) # generates code
     t=llvm_compile(one,{})
     z=t()
     llvm_dump_module()
@@ -451,7 +453,7 @@ def _test8():
     import ctypes
     v0=(ctypes.ARRAY(ctypes.c_int32,16)(),ctypes.ARRAY(ctypes.c_double,16)())
     v1=(ctypes.ARRAY(ctypes.c_int32,16)(),ctypes.ARRAY(ctypes.c_double,16)())
-    print v0,v1
+    print(v0,v1)
     return z(0.,1,v0[0],v0[1],1,v1[0],v1[1])
 
 def _test8_0():
@@ -498,9 +500,9 @@ def _test8_0():
     v1=[ctypes.ARRAY(ctypes.c_int32,16)(1,2),
         ctypes.ARRAY(ctypes.c_double,16)(0.1,1.0)]
 
-    print z(0.,
+    print(z(0.,
             2, ctypes.pointer(v0[0]),ctypes.pointer(v0[1]),
-            2, ctypes.pointer(v1[0]),ctypes.pointer(v1[1]))
+            2, ctypes.pointer(v1[0]),ctypes.pointer(v1[1])))
 
 def _test():
     for i in (_test0,_test0_1,
@@ -511,5 +513,8 @@ def _test():
               _test5,_test5_1,
               _test6,_test7,
               _test8,_test8_0):
-        print "Starting test:", i
+        print("Starting test:", i)
         i()
+
+if __name__ == '__main__':
+    _test()
