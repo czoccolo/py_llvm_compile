@@ -85,6 +85,9 @@ class expression:
     def displ(self, offset: Any) -> binop:
         return binop("displ", self, box(offset))
 
+    def store(self, index: Any, value: Any) -> store:
+        return store(self, index, value)
+
 
 expression._load_binops()
 expression._load_unops()
@@ -235,6 +238,116 @@ class fix(expression):
         return visitor.visit_fix(self._var, self._expr)
 
 
+class struct_val(expression):
+    def __init__(self, *elements: Any) -> None:
+        self._elements = [box(el) for el in elements]
+
+    def __str__(self) -> str:
+        return f"struct_val({','.join(str(e) for e in self._elements)})"
+
+    def _accept(self, visitor: ASTVisitor[T]) -> T:
+        return visitor.visit_struct_val(self._elements)
+
+
+class monad_ok(expression):
+    def __init__(self, monad_family: str, value: Any = None) -> None:
+        self._monad_family = monad_family
+        self._value = box(value) if value is not None else None
+
+    def __str__(self) -> str:
+        inner = "" if self._value is None else str(self._value)
+        return f"{self._monad_family}.ok({inner})"
+
+    def _accept(self, visitor: ASTVisitor[T]) -> T:
+        return visitor.visit_monad_ok(self._monad_family, self._value)
+
+
+class monad_err(expression):
+    def __init__(
+        self,
+        monad_family: str,
+        code: Any = None,
+        value_type: ASTType | None = None,
+    ) -> None:
+        self._monad_family = monad_family
+        self._code = box(code) if code is not None else None
+        self._value_type = value_type
+
+    def __str__(self) -> str:
+        parts = []
+        if self._code is not None:
+            parts.append(str(self._code))
+        if self._value_type is not None:
+            parts.append(str(self._value_type))
+        return f"{self._monad_family}.err({','.join(parts)})"
+
+    def _accept(self, visitor: ASTVisitor[T]) -> T:
+        return visitor.visit_monad_err(self._monad_family, self._code, self._value_type)
+
+
+def ok(value: Any = None) -> monad_ok:
+    return monad_ok("StatusOr", value)
+
+
+def err(code: Any, value_type: ASTType | None = None) -> monad_err:
+    return monad_err("StatusOr", code=code, value_type=value_type)
+
+
+def just(value: Any = None) -> monad_ok:
+    return monad_ok("Maybe", value)
+
+
+def nothing(value_type: ASTType | None = None) -> monad_err:
+    return monad_err("Maybe", code=None, value_type=value_type)
+
+
+LetTarget = variable | tuple[variable, ...] | None
+
+
+class let(expression):
+    def __init__(self, target: LetTarget, rhs: Any, body: Any) -> None:
+        if target is not None and not isinstance(target, (variable, tuple)):
+            raise TypeError("let target must be a variable, a tuple of variables, or None")
+        if isinstance(target, tuple) and not all(isinstance(v, variable) for v in target):
+            raise TypeError("let destructuring target must contain only variables")
+        self._target = target
+        self._rhs = box(rhs)
+        self._body = box(body)
+
+    def __str__(self) -> str:
+        return f"let({self._target}={self._rhs} in {self._body})"
+
+    def _accept(self, visitor: ASTVisitor[T]) -> T:
+        return visitor.visit_let(self._target, self._rhs, self._body)
+
+
+class store(expression):
+    def __init__(self, ptr: Any, index: Any, value: Any) -> None:
+        self._ptr = box(ptr)
+        self._index = box(index)
+        self._value = box(value)
+
+    def __str__(self) -> str:
+        return f"store({self._ptr}[{self._index}]={self._value})"
+
+    def _accept(self, visitor: ASTVisitor[T]) -> T:
+        return visitor.visit_store(self._ptr, self._index, self._value)
+
+
+def do(*steps: Any) -> expression:
+    """Desugar a sequence of (target, rhs) bindings and expressions into nested let()."""
+    if not steps:
+        raise ValueError("do() requires at least one expression")
+    result = box(steps[-1])
+    for step in reversed(steps[:-1]):
+        if isinstance(step, tuple) and len(step) == 2:
+            target, rhs = step
+            result = let(target, rhs, result)
+        else:
+            result = let(None, step, result)
+    return result
+
+
 def box(expr: Any) -> expression:
     if isinstance(expr, expression):
         return expr
@@ -283,6 +396,52 @@ class ASTVisitor(Generic[T]):
 
     def visit_call(self, fun: expression, args: Sequence[expression]) -> T:
         raise NotImplementedError
+
+    def visit_struct_val(self, elements: Sequence[expression]) -> T:
+        raise NotImplementedError
+
+    def visit_monad_ok(self, monad_family: str, value: expression | None) -> T:
+        raise NotImplementedError
+
+    def visit_monad_err(
+        self,
+        monad_family: str,
+        code: expression | None,
+        value_type: ASTType | None,
+    ) -> T:
+        raise NotImplementedError
+
+    def visit_let(self, target: LetTarget, rhs: expression, body: expression) -> T:
+        raise NotImplementedError
+
+    def visit_store(self, ptr: expression, index: expression, value: expression) -> T:
+        raise NotImplementedError
+
+
+class _EvalMonadVal:
+    def __init__(
+        self,
+        monad_family: str,
+        is_ok: bool,
+        fields: tuple[Any, ...],
+        value: Any,
+    ) -> None:
+        self.monad_family = monad_family
+        self.is_ok = is_ok
+        self.fields = fields
+        self.value = value
+
+    def __repr__(self) -> str:
+        return f"{self.monad_family}{self.fields}"
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, _EvalMonadVal):
+            return NotImplemented
+        return (
+            self.monad_family == other.monad_family
+            and self.is_ok == other.is_ok
+            and self.fields == other.fields
+        )
 
 
 class EvalVisitor(ASTVisitor[Any]):
@@ -352,6 +511,65 @@ class EvalVisitor(ASTVisitor[Any]):
     def visit_call(self, fun: expression, args: Sequence[expression]) -> Any:
         return self.ops["call"](fun._accept(self), (arg._accept(self) for arg in args))
 
+    def visit_struct_val(self, elements: Sequence[expression]) -> tuple[Any, ...]:
+        return tuple(el._accept(self) for el in elements)
+
+    def visit_monad_ok(self, monad_family: str, value: expression | None) -> _EvalMonadVal:
+        val = None if value is None else value._accept(self)
+        if monad_family == "StatusOr":
+            fields: tuple[Any, ...] = (0,) if value is None else (0, val)
+            return _EvalMonadVal(monad_family, True, fields, val)
+        if monad_family == "Maybe":
+            fields = (True,) if value is None else (True, val)
+            return _EvalMonadVal(monad_family, True, fields, val)
+        raise TypeError(f"Unsupported monad family: {monad_family}")
+
+    def visit_monad_err(
+        self,
+        monad_family: str,
+        code: expression | None,
+        value_type: ASTType | None,
+    ) -> _EvalMonadVal:
+        if monad_family == "StatusOr":
+            status_code = 1 if code is None else code._accept(self)
+            fields: tuple[Any, ...] = (
+                (status_code,) if value_type is void_t else (status_code, None)
+            )
+            return _EvalMonadVal(monad_family, False, fields, None)
+        if monad_family == "Maybe":
+            fields = (False,) if value_type is void_t else (False, None)
+            return _EvalMonadVal(monad_family, False, fields, None)
+        raise TypeError(f"Unsupported monad family: {monad_family}")
+
+    def visit_let(self, target: LetTarget, rhs: expression, body: expression) -> Any:
+        val = rhs._accept(self)
+        if isinstance(target, tuple):
+            fields = val.fields if isinstance(val, _EvalMonadVal) else val
+            if len(fields) != len(target):
+                raise TypeError(
+                    f"Cannot destructure {len(fields)} fields into {len(target)} variables"
+                )
+            scope = self.new_scope(
+                zip((v.name() for v in target), fields, strict=True),
+            )
+            return body._accept(scope)
+        if isinstance(val, _EvalMonadVal):
+            if not val.is_ok:
+                return val
+            if target is None:
+                return body._accept(self)
+            return body._accept(self.new_scope([(target.name(), val.value)]))
+        if target is None:
+            return body._accept(self)
+        return body._accept(self.new_scope([(target.name(), val)]))
+
+    def visit_store(self, ptr: expression, index: expression, value: expression) -> None:
+        arr = ptr._accept(self)
+        idx = index._accept(self)
+        val = value._accept(self)
+        arr[idx] = val
+        return None
+
 
 PYTHON_OPS: dict[str, Callable[..., Any]] = {
     "add": lambda x, y: x + y,
@@ -420,6 +638,12 @@ class TypeVisitor(Generic[T]):
         raise NotImplementedError
 
     def struct(self, field_types: Sequence[ASTType]) -> T:
+        raise NotImplementedError
+
+    def void(self) -> T:
+        raise NotImplementedError
+
+    def monad(self, monad_type: MonadType) -> T:
         raise NotImplementedError
 
 
@@ -508,10 +732,58 @@ class struct(ASTType):
         return visitor.struct(self.types)
 
 
+class _VoidType(ASTType):
+    def __str__(self) -> str:
+        return "void_t"
+
+    def _accept(self, visitor: TypeVisitor[T]) -> T:
+        return visitor.void()
+
+
+void_t = _VoidType()
 bool_t = integer(1)
 int8_t = integer(8)
 int32_t = integer(32)
 int64_t = integer(64)
+status_t = int32_t
 float_t = real(32)
 double_t = real(64)
 cstring = pointer(int8_t)
+
+
+class MonadType(ASTType):
+    monad_family: str
+    value_type: ASTType
+    fields: list[ASTType]
+
+    def __init__(
+        self,
+        monad_family: str,
+        value_type: ASTType,
+        fields: Sequence[ASTType],
+    ) -> None:
+        self.monad_family = monad_family
+        self.value_type = value_type
+        self.fields = list(fields)
+
+    @property
+    def is_void_payload(self) -> bool:
+        return isinstance(self.value_type, _VoidType)
+
+    def __str__(self) -> str:
+        return f"{self.monad_family}[{self.value_type}]"
+
+    def _accept(self, visitor: TypeVisitor[T]) -> T:
+        return visitor.monad(self)
+
+
+class status_or(MonadType):
+    def __init__(self, value_type: ASTType = void_t) -> None:
+        fields = [status_t] if isinstance(value_type, _VoidType) else [status_t, value_type]
+        super().__init__("StatusOr", value_type, fields)
+
+
+class maybe(MonadType):
+    def __init__(self, value_type: ASTType = void_t) -> None:
+        fields = [bool_t] if isinstance(value_type, _VoidType) else [bool_t, value_type]
+        super().__init__("Maybe", value_type, fields)

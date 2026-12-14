@@ -22,7 +22,7 @@ from typing import Any
 
 import llvmlite.ir as ir
 
-from .ast import ASTType, ASTVisitor, TypeVisitor, expression, variable
+from .ast import ASTType, ASTVisitor, LetTarget, MonadType, TypeVisitor, expression, variable
 from .llvm_w import (
     CompilationUnit,
     CompiledFunction,
@@ -30,6 +30,9 @@ from .llvm_w import (
     EnhancedBuilder,
     LLVMContext,
     LLVMType,
+    get_monad_descriptor,
+    llvm_is_struct,
+    llvm_monad_info,
     llvm_rt_value,
     llvm_type,
     llvm_type_apply,
@@ -57,6 +60,12 @@ class ASTToLLVMTypeVisitor(TypeVisitor[ir.Type]):
     def struct(self, field_types: Sequence[ASTType]) -> ir.LiteralStructType:
         return LLVMType.struct([t._accept(self) for t in field_types])
 
+    def void(self) -> ir.VoidType:
+        return LLVMType.void()
+
+    def monad(self, monad_type: MonadType) -> ir.IdentifiedStructType:
+        return LLVMType.monad(monad_type.monad_family, monad_type.value_type._accept(self))
+
 
 _ast2llvm_tv = ASTToLLVMTypeVisitor()
 
@@ -65,11 +74,46 @@ def ast2llvm_type(ast_type: ASTType) -> ir.Type:
     return ast_type._accept(_ast2llvm_tv)
 
 
+def _reject_struct_in_expr(llvm_t: ir.Type | None) -> None:
+    if llvm_t is not None and llvm_is_struct(llvm_t):
+        raise TypeError(
+            "Struct/Monad values cannot be used directly in expressions; "
+            "bind or destructure them with let()"
+        )
+
+
+def _unify_types(t1: ir.Type | None, t2: ir.Type | None) -> ir.Type | None:
+    if t1 is None:
+        return t2
+    if t2 is None:
+        return t1
+    if t1 == t2:
+        return t1
+    m1 = llvm_monad_info(t1)
+    m2 = llvm_monad_info(t2)
+    if m1 is not None or m2 is not None:
+        if m1 is None or m2 is None or m1[0] != m2[0]:
+            raise TypeError(f"Cannot unify incompatible types {t1} and {t2}")
+        if isinstance(m1[1], ir.VoidType):
+            return t2
+        if isinstance(m2[1], ir.VoidType):
+            return t1
+        promoted = _unify_types(m1[1], m2[1])
+        assert promoted is not None
+        return LLVMType.monad(m1[0], promoted)
+    if llvm_is_struct(t1) or llvm_is_struct(t2):
+        raise TypeError(f"Cannot unify incompatible struct types {t1} and {t2}")
+    return llvm_type_promote(t1, t2)
+
+
 def type_1_op(op: str, llvm_t: ir.Type | None) -> ir.Type | None:
+    _reject_struct_in_expr(llvm_t)
     return llvm_t
 
 
 def type_2_op(op: str, llvm_t1: ir.Type | None, llvm_t2: ir.Type | None) -> ir.Type | None:
+    _reject_struct_in_expr(llvm_t1)
+    _reject_struct_in_expr(llvm_t2)
     if llvm_t1 is None:
         return llvm_t2
     if llvm_t2 is None:
@@ -113,13 +157,8 @@ class TypeDeductionVisitor(ASTVisitor[ir.Type | None]):
     def visit_if(
         self, cond: expression, on_true: expression, on_false: expression
     ) -> ir.Type | None:
-        t_true = on_true._accept(self)
-        t_false = on_false._accept(self)
-        if t_true is None:
-            return t_false
-        if t_false is None:
-            return t_true
-        return llvm_type_promote(t_true, t_false)
+        _reject_struct_in_expr(cond._accept(self))
+        return _unify_types(on_true._accept(self), on_false._accept(self))
 
     def visit_extern(
         self, name: str, return_type: ASTType, param_types: Sequence[ASTType]
@@ -159,6 +198,71 @@ class TypeDeductionVisitor(ASTVisitor[ir.Type | None]):
             return None
         arg_types = [arg._accept(self) for arg in args]
         return llvm_type_apply(ty, *(t for t in arg_types if t is not None))
+
+    def visit_struct_val(self, elements: Sequence[expression]) -> ir.LiteralStructType:
+        elem_types: list[ir.Type] = []
+        for el in elements:
+            et = el._accept(self)
+            assert et is not None
+            elem_types.append(et)
+        return LLVMType.struct(elem_types)
+
+    def visit_monad_ok(
+        self, monad_family: str, value: expression | None
+    ) -> ir.IdentifiedStructType:
+        val_t = LLVMType.void() if value is None else value._accept(self)
+        assert val_t is not None
+        return LLVMType.monad(monad_family, val_t)
+
+    def visit_monad_err(
+        self,
+        monad_family: str,
+        code: expression | None,
+        value_type: ASTType | None,
+    ) -> ir.IdentifiedStructType:
+        val_t = LLVMType.void() if value_type is None else ast2llvm_type(value_type)
+        return LLVMType.monad(monad_family, val_t)
+
+    def visit_let(self, target: LetTarget, rhs: expression, body: expression) -> ir.Type | None:
+        rhs_t = rhs._accept(self)
+        if isinstance(target, tuple):
+            if not isinstance(rhs_t, ir.BaseStructType):
+                raise TypeError(f"Cannot destructure non-struct type {rhs_t}")
+            if len(rhs_t.elements) != len(target):
+                raise TypeError(
+                    f"Cannot destructure {len(rhs_t.elements)} fields into {len(target)} variables"
+                )
+            child = self.new_scope(zip((v.name() for v in target), rhs_t.elements, strict=True))
+            return body._accept(child)
+
+        monad_info = None if rhs_t is None else llvm_monad_info(rhs_t)
+        if monad_info is not None:
+            family, payload_t = monad_info
+            if target is None:
+                body_t = body._accept(self)
+            else:
+                if isinstance(payload_t, ir.VoidType):
+                    raise TypeError(
+                        f"Cannot bind void payload of {rhs_t} to variable {target.name()!r}"
+                    )
+                body_t = body._accept(self.new_scope([(target.name(), payload_t)]))
+            if body_t is not None:
+                body_monad = llvm_monad_info(body_t)
+                if body_monad is None or body_monad[0] != family:
+                    raise TypeError(
+                        f"Monadic let on {family} requires enclosing function to return "
+                        f"{family}[R], got {body_t}"
+                    )
+            return body_t
+
+        if target is None:
+            return body._accept(self)
+        if isinstance(rhs_t, ir.VoidType):
+            raise TypeError(f"Cannot bind void expression to variable {target.name()!r}")
+        return body._accept(self.new_scope([(target.name(), rhs_t)]))
+
+    def visit_store(self, ptr: expression, index: expression, value: expression) -> ir.VoidType:
+        return LLVMType.void()
 
 
 def _vname(val: ir.Value) -> str:
@@ -204,11 +308,16 @@ def _compile_ir_function(
         cv.type_v.env[fix_var_name] = LLVMType.pointer(fsig)
         cv.env[fix_var_name] = my_fun
     res = expr._accept(cv)
-    builder.ret(res)
+    if isinstance(return_type, ir.VoidType):
+        builder.ret_void()
+    else:
+        assert res is not None
+        res = builder.coerce(return_type, res, f"({return_type}){_vname(res)}")
+        builder.ret(res)
     return my_fun
 
 
-class CompileVisitor(ASTVisitor[ir.Value]):
+class CompileVisitor(ASTVisitor[ir.Value | None]):
     def __init__(
         self,
         unit: CompilationUnit,
@@ -266,6 +375,21 @@ class CompileVisitor(ASTVisitor[ir.Value]):
         for cmp_op in ("eq", "ge", "gt", "le", "lt", "ne"):
             self.binops[cmp_op] = lambda x, y, n, _op=cmp_op: builder.cmp(_op, x, y, n)
 
+    def with_scope(self, bindings: Sequence[tuple[str, ir.Value, ir.Type]]) -> CompileVisitor:
+        child_tv = self.type_v.new_scope((name, ty) for name, _val, ty in bindings)
+        child_env = self.env.copy()
+        for name, val, _ty in bindings:
+            child_env[name] = val
+        child = CompileVisitor.__new__(CompileVisitor)
+        child.unit = self.unit
+        child.fun = self.fun
+        child.env = child_env
+        child.type_v = child_tv
+        child.builder = self.builder
+        child.unops = self.unops
+        child.binops = self.binops
+        return child
+
     def visit_const(self, value: Any) -> ir.Constant:
         return llvm_rt_value(self.type_v.visit_const(value), value)
 
@@ -298,13 +422,17 @@ class CompileVisitor(ASTVisitor[ir.Value]):
         addr = self.builder.gep(l_val, (r_val,), name="address")
         return self.builder.load(addr, name="value") if op == "getitem" else addr
 
-    def visit_if(self, cond: expression, on_true: expression, on_false: expression) -> ir.Value:
+    def visit_if(
+        self, cond: expression, on_true: expression, on_false: expression
+    ) -> ir.Value | None:
         t_left = on_true._accept(self.type_v)
         t_right = on_false._accept(self.type_v)
-        assert t_left is not None and t_right is not None
-        dest_type = llvm_type_promote(t_left, t_right)
+        dest_type = _unify_types(t_left, t_right)
+        assert dest_type is not None
 
         cond_val = cond._accept(self)
+        assert cond_val is not None
+        _reject_struct_in_expr(cond_val.type)
         cond_val = self.builder.coerce(LLVMType.int(1), cond_val, f"(bool){_vname(cond_val)}")
         then_br = self.fun.append_basic_block("cond_true")
         else_br = self.fun.append_basic_block("cond_false")
@@ -313,20 +441,34 @@ class CompileVisitor(ASTVisitor[ir.Value]):
 
         self.builder.position_at_end(then_br)
         l_val = on_true._accept(self)
-        l_val = self.builder.coerce(dest_type, l_val, f"({dest_type}){_vname(l_val)}")
-        self.builder.branch(merge_bl)
-        then_br = self.builder.block
+        then_falls_through = not self.builder.block.is_terminated
+        if then_falls_through:
+            if not isinstance(dest_type, ir.VoidType):
+                assert l_val is not None
+                l_val = self.builder.coerce(dest_type, l_val, f"({dest_type}){_vname(l_val)}")
+            self.builder.branch(merge_bl)
+            then_br = self.builder.block
 
         self.builder.position_at_end(else_br)
         r_val = on_false._accept(self)
-        r_val = self.builder.coerce(dest_type, r_val, f"({dest_type}){_vname(r_val)}")
-        self.builder.branch(merge_bl)
-        else_br = self.builder.block
+        else_falls_through = not self.builder.block.is_terminated
+        if else_falls_through:
+            if not isinstance(dest_type, ir.VoidType):
+                assert r_val is not None
+                r_val = self.builder.coerce(dest_type, r_val, f"({dest_type}){_vname(r_val)}")
+            self.builder.branch(merge_bl)
+            else_br = self.builder.block
 
         self.builder.position_at_end(merge_bl)
+        if isinstance(dest_type, ir.VoidType):
+            return None
         phi = self.builder.phi(dest_type, "$if")
-        phi.add_incoming(l_val, then_br)
-        phi.add_incoming(r_val, else_br)
+        if then_falls_through:
+            assert l_val is not None
+            phi.add_incoming(l_val, then_br)
+        if else_falls_through:
+            assert r_val is not None
+            phi.add_incoming(r_val, else_br)
         return phi
 
     def visit_fix(self, var_name: str, expr: expression) -> ir.Value:
@@ -381,11 +523,102 @@ class CompileVisitor(ASTVisitor[ir.Value]):
 
     def visit_call(self, fun: expression, args: Sequence[expression]) -> ir.Value:
         llvm_fun = fun._accept(self)
+        assert llvm_fun is not None
         coerced_args = [
             self.builder.coerce(formal, actual._accept(self), "(argcast)")
             for formal, actual in zip(llvm_type_fun(llvm_fun.type).args, args, strict=True)
         ]
         return self.builder.call(llvm_fun, coerced_args)
+
+    def visit_struct_val(self, elements: Sequence[expression]) -> ir.Value:
+        vals: list[ir.Value] = []
+        for el in elements:
+            v = el._accept(self)
+            assert v is not None
+            vals.append(v)
+        sty = LLVMType.struct([v.type for v in vals])
+        agg: ir.Value = ir.Constant(sty, ir.Undefined)
+        for i, v in enumerate(vals):
+            agg = self.builder.insert_value(agg, v, i)
+        return agg
+
+    def visit_monad_ok(self, monad_family: str, value: expression | None) -> ir.Value:
+        desc = get_monad_descriptor(monad_family)
+        val = None if value is None else value._accept(self)
+        val_t = LLVMType.void() if val is None else val.type
+        monad_ty = LLVMType.monad(monad_family, val_t)
+        return desc.emit_ok(self.builder, monad_ty, val)
+
+    def visit_monad_err(
+        self,
+        monad_family: str,
+        code: expression | None,
+        value_type: ASTType | None,
+    ) -> ir.Value:
+        desc = get_monad_descriptor(monad_family)
+        code_val = None if code is None else code._accept(self)
+        val_t = LLVMType.void() if value_type is None else ast2llvm_type(value_type)
+        monad_ty = LLVMType.monad(monad_family, val_t)
+        return desc.emit_err(self.builder, monad_ty, code_val)
+
+    def visit_let(self, target: LetTarget, rhs: expression, body: expression) -> ir.Value | None:
+        rhs_val = rhs._accept(self)
+
+        if isinstance(target, tuple):
+            assert rhs_val is not None and isinstance(rhs_val.type, ir.BaseStructType)
+            bindings = [
+                (
+                    v.name(),
+                    self.builder.extract_value(rhs_val, i, name=v.name()),
+                    rhs_val.type.elements[i],
+                )
+                for i, v in enumerate(target)
+            ]
+            return body._accept(self.with_scope(bindings))
+
+        monad_info = None if rhs_val is None else llvm_monad_info(rhs_val.type)
+        if monad_info is not None:
+            assert rhs_val is not None
+            family, payload_t = monad_info
+            ret_ty = llvm_type_fun(self.fun.type).return_type
+            ret_monad = llvm_monad_info(ret_ty)
+            if ret_monad is None or ret_monad[0] != family:
+                raise TypeError(
+                    f"Monadic let on {family} requires enclosing function to return "
+                    f"{family}[R], got {ret_ty}"
+                )
+            desc = get_monad_descriptor(family)
+            is_ok = desc.emit_is_ok(self.builder, rhs_val)
+            ok_bb = self.fun.append_basic_block("monad_ok")
+            err_bb = self.fun.append_basic_block("monad_err")
+            self.builder.cbranch(is_ok, ok_bb, err_bb)
+
+            self.builder.position_at_end(err_bb)
+            assert isinstance(ret_ty, ir.IdentifiedStructType)
+            self.builder.ret(desc.emit_propagate(self.builder, rhs_val, ret_ty))
+
+            self.builder.position_at_end(ok_bb)
+            if target is None:
+                return body._accept(self)
+            unwrapped = self.builder.extract_value(rhs_val, 1, name=target.name())
+            return body._accept(self.with_scope([(target.name(), unwrapped, payload_t)]))
+
+        if target is None:
+            return body._accept(self)
+        assert rhs_val is not None
+        return body._accept(self.with_scope([(target.name(), rhs_val, rhs_val.type)]))
+
+    def visit_store(self, ptr: expression, index: expression, value: expression) -> None:
+        ptr_val = ptr._accept(self)
+        idx_val = index._accept(self)
+        val = value._accept(self)
+        assert ptr_val is not None and idx_val is not None and val is not None
+        idx_coerced = self.builder.coerce(LLVMType.int(), idx_val, f"(int){_vname(idx_val)}")
+        elem_t = llvm_type_elem(ptr_val.type)
+        val_coerced = self.builder.coerce(elem_t, val, f"({elem_t}){_vname(val)}")
+        addr = self.builder.gep(ptr_val, (idx_coerced,), name="store_addr")
+        self.builder.store(val_coerced, addr)
+        return None
 
 
 class Compiler:
@@ -400,6 +633,11 @@ class Compiler:
 
     def dump_ir(self) -> None:
         self.context.dump_ir()
+
+    def register_type_handler(
+        self, type_key: str, handler: Callable[[tuple[Any, ...]], Any]
+    ) -> None:
+        self.context.register_type_handler(type_key, handler)
 
     def compile(self, expr: expression, var_types: Mapping[str, ASTType]) -> CompiledFunction:
         unit = self.context.new_unit()
