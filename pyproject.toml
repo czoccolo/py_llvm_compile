@@ -5,8 +5,8 @@ build-backend = "hatchling.build"
 [project]
 name = "py-llvm-compile"
 version = "0.1.0"
-description = "A small experiment to allow defining and invoking native functions in Python using LLVM."
-readme = { file = "README", content-type = "text/plain" }
+description = "Expression-oriented LLVM ORC LLJIT compiler DSL for Python with monadic error handling, zero-copy Buffer Protocol interop, and Python callbacks."
+readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 authors = [

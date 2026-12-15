@@ -144,7 +144,7 @@ def _current_call_frame() -> _CallFrame | None:
 
 
 class LLVMStatusError(RuntimeError):
-    """Raised when a JIT-compiled function returns a non-OK StatusOr status code."""
+    """Non-zero int32 ``StatusOr`` error code raised at or across the Python/JIT boundary."""
 
     def __init__(self, code: int) -> None:
         if isinstance(code, bool) or not isinstance(code, int):
@@ -157,6 +157,8 @@ class LLVMStatusError(RuntimeError):
 
 @dataclass(frozen=True)
 class MonadDescriptor:
+    """Codegen and Python-marshaling specification for a registered monad family."""
+
     family: str
     tag_type: ir.Type
     emit_is_ok: Callable[[EnhancedBuilder, ir.Value], ir.Value]
@@ -184,6 +186,7 @@ _monad_registry: dict[str, MonadDescriptor] = {}
 
 
 def register_monad(descriptor: MonadDescriptor) -> None:
+    """Register a custom ``MonadDescriptor`` globally by ``descriptor.family``."""
     _monad_registry[descriptor.family] = descriptor
 
 
@@ -2041,6 +2044,8 @@ class EnhancedBuilder(ir.IRBuilder):
 
 
 class CompiledFunction:
+    """JIT-compiled callable invoked with keyword arguments matching ``var_types``."""
+
     def __init__(
         self,
         fn: Callable[..., Any],
@@ -2063,6 +2068,8 @@ class CompiledFunction:
 
 
 class CompiledOrderedFunction:
+    """JIT-compiled callable invoked with positional arguments matching ``var_types`` order."""
+
     def __init__(
         self,
         fn: Callable[..., Any],

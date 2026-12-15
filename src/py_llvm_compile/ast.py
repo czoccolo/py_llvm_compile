@@ -56,6 +56,12 @@ _UNOPS = ("abs", "invert", "neg", "pos")
 
 
 class expression:
+    """Base class for all AST expression nodes.
+
+    Overloads Python arithmetic, bitwise, comparison, indexing (``expr[i]``),
+    and call (``expr(*args)``) operators to construct AST nodes symbolically.
+    """
+
     @staticmethod
     def _load_binops() -> None:
         for op in _BINOPS + _CMPOPS:
@@ -83,9 +89,11 @@ class expression:
         raise NotImplementedError
 
     def displ(self, offset: Any) -> binop:
+        """Return a pointer displaced by ``offset`` elements (pointer arithmetic)."""
         return binop("displ", self, box(offset))
 
     def store(self, index: Any, value: Any) -> store:
+        """Store ``value`` at ``self[index]`` (yields ``void_t``)."""
         return store(self, index, value)
 
 
@@ -94,6 +102,8 @@ expression._load_unops()
 
 
 class callexpr(expression):
+    """Function call expression ``fun(*args)``."""
+
     def __init__(self, fun: expression, args: Sequence[Any]) -> None:
         self._fun = fun
         self._args = [box(arg) for arg in args]
@@ -106,6 +116,8 @@ class callexpr(expression):
 
 
 class binop(expression):
+    """Binary operator expression."""
+
     def __init__(self, op: str, left: expression, right: expression) -> None:
         self._op = op
         self._left = left
@@ -119,6 +131,8 @@ class binop(expression):
 
 
 class unaryop(expression):
+    """Unary operator expression."""
+
     def __init__(self, op: str, operand: expression) -> None:
         self._op = op
         self._operand = operand
@@ -131,6 +145,8 @@ class unaryop(expression):
 
 
 class variable(expression):
+    """Named or auto-generated symbolic variable."""
+
     def __init__(self, name: str | None = None) -> None:
         self._name = name if name is not None else f"_var_${id(self)}"
 
@@ -145,6 +161,8 @@ class variable(expression):
 
 
 class const(expression):
+    """Literal constant expression (bool, int, float, str, or bytes)."""
+
     def __init__(self, value: Any) -> None:
         self._value = value
 
@@ -156,6 +174,8 @@ class const(expression):
 
 
 class condition(expression):
+    """Lazy conditional expression evaluating ``on_true`` or ``on_false`` based on ``cond``."""
+
     def __init__(self, cond: Any, on_true: Any, on_false: Any) -> None:
         self._cond = box(cond)
         self._on_true = box(on_true)
@@ -169,6 +189,8 @@ class condition(expression):
 
 
 class extern(expression):
+    """External symbol declaration (C library symbol, exported JIT function, or callback)."""
+
     def __init__(self, name: str, return_type: ASTType, param_types: Sequence[ASTType]) -> None:
         self._name = name
         self._return_type = return_type
@@ -182,6 +204,8 @@ class extern(expression):
 
 
 class function(expression):
+    """Named exported LLVM function definition (supports recursion and cross-unit linking)."""
+
     def __init__(
         self,
         name: str,
@@ -203,6 +227,8 @@ class function(expression):
 
 
 class lamb(expression):
+    """Internal module-level anonymous function (does not capture outer local variables)."""
+
     def __init__(
         self,
         params: Sequence[variable],
@@ -227,6 +253,8 @@ class lamb(expression):
 
 
 class fix(expression):
+    """Fixed-point combinator binding ``var`` recursively to a ``lamb`` definition."""
+
     def __init__(self, var: variable, expr: expression) -> None:
         self._var = var.name()
         self._expr = expr
@@ -239,6 +267,8 @@ class fix(expression):
 
 
 class struct_val(expression):
+    """Construct a multi-value anonymous ``struct`` from ``elements``."""
+
     def __init__(self, *elements: Any) -> None:
         self._elements = [box(el) for el in elements]
 
@@ -250,6 +280,8 @@ class struct_val(expression):
 
 
 class monad_ok(expression):
+    """Generic success/present constructor for a registered ``monad_family``."""
+
     def __init__(self, monad_family: str, value: Any = None) -> None:
         self._monad_family = monad_family
         self._value = box(value) if value is not None else None
@@ -263,6 +295,8 @@ class monad_ok(expression):
 
 
 class monad_err(expression):
+    """Generic failure/empty constructor for a registered ``monad_family``."""
+
     def __init__(
         self,
         monad_family: str,
@@ -286,18 +320,22 @@ class monad_err(expression):
 
 
 def ok(value: Any = None) -> monad_ok:
+    """Construct a successful ``StatusOr`` value (or ``StatusOr[void_t]`` when omitted)."""
     return monad_ok("StatusOr", value)
 
 
 def err(code: Any, value_type: ASTType | None = None) -> monad_err:
+    """Construct a failed ``StatusOr`` with non-zero int32 ``code`` and optional ``value_type``."""
     return monad_err("StatusOr", code=code, value_type=value_type)
 
 
 def just(value: Any = None) -> monad_ok:
+    """Construct a present ``Maybe`` value (or ``Maybe[void_t]`` if ``value`` is omitted)."""
     return monad_ok("Maybe", value)
 
 
 def nothing(value_type: ASTType | None = None) -> monad_err:
+    """Construct an empty ``Maybe`` with optional ``value_type``."""
     return monad_err("Maybe", code=None, value_type=value_type)
 
 
@@ -305,6 +343,14 @@ LetTarget = variable | tuple[variable, ...] | None
 
 
 class let(expression):
+    """Local binding, monadic bind (``>>=``), or tuple destructuring expression.
+
+    - ``let(x, rhs, body)``: binds scalar/struct ``rhs`` to ``x``, or unwraps monadic
+      ``rhs`` (short-circuiting on failure within a function of the same monad family).
+    - ``let(None, rhs, body)``: sequences ``void_t`` or monadic ``rhs``, discarding its payload.
+    - ``let((f0, f1, ...), rhs, body)``: explicitly destructures any ``struct`` or ``MonadType``.
+    """
+
     def __init__(self, target: LetTarget, rhs: Any, body: Any) -> None:
         if target is not None and not isinstance(target, (variable, tuple)):
             raise TypeError("let target must be a variable, a tuple of variables, or None")
@@ -322,6 +368,8 @@ class let(expression):
 
 
 class store(expression):
+    """Write ``value`` to ``ptr[index]`` on a mutable ``pointer(T)`` (type ``void_t``)."""
+
     def __init__(self, ptr: Any, index: Any, value: Any) -> None:
         self._ptr = box(ptr)
         self._index = box(index)
@@ -349,12 +397,15 @@ def do(*steps: Any) -> expression:
 
 
 def box(expr: Any) -> expression:
+    """Wrap Python literals in ``const(...)`` while passing ``expression`` nodes through."""
     if isinstance(expr, expression):
         return expr
     return const(expr)
 
 
 class ASTVisitor(Generic[T]):
+    """Generic visitor interface for ``expression`` AST nodes."""
+
     def visit_const(self, value: Any) -> T:
         raise NotImplementedError
 
@@ -447,6 +498,8 @@ class _EvalMonadVal:
 
 
 class EvalVisitor(ASTVisitor[Any]):
+    """Pure-Python AST evaluation visitor backing ``evaluate()``."""
+
     def __init__(self, env: Mapping[str, Any], ops: dict[str, Callable[..., Any]]) -> None:
         self.env: dict[str, Any] = dict(env)
         self.ops = ops
@@ -632,11 +685,14 @@ def evaluate(
     env: Mapping[str, Any],
     ops: dict[str, Callable[..., Any]] | None = None,
 ) -> Any:
+    """Pure-Python reference interpreter for ``py_llvm_compile`` AST expressions."""
     active_ops = PYTHON_OPS.copy() if ops is None else ops
     return expr._accept(EvalVisitor(env, active_ops))
 
 
 class TypeVisitor(Generic[T]):
+    """Generic visitor interface for ``ASTType`` nodes."""
+
     def integer(self, bits: int, signed: bool = True) -> T:
         raise NotImplementedError
 
@@ -669,6 +725,8 @@ class TypeVisitor(Generic[T]):
 
 
 class ASTType:
+    """Base class for all frontend types in ``py_llvm_compile``."""
+
     def __call__(self, value: Any) -> Any:
         return value
 
@@ -683,6 +741,8 @@ class ASTType:
 
 
 class integer(ASTType):
+    """Signed or unsigned fixed-width two's-complement integer type (or 1-bit ``bool_t``)."""
+
     def __init__(self, bits: int = 32, signed: bool = True) -> None:
         self.bits = bits
         self.signed = False if bits == 1 else signed
@@ -715,6 +775,8 @@ class integer(ASTType):
 
 
 class real(ASTType):
+    """IEEE-754 floating-point type (32-bit ``float_t`` or 64-bit ``double_t``)."""
+
     def __init__(self, bits: int = 64) -> None:
         self.bits = bits
 
@@ -741,6 +803,8 @@ class real(ASTType):
 
 
 class pointer(ASTType):
+    """Typed raw pointer ``T*`` (mutable by default, or read-only when ``readonly=True``)."""
+
     def __init__(self, pointee: ASTType, readonly: bool = False) -> None:
         self.element = pointee
         self.readonly = readonly
@@ -763,6 +827,7 @@ class pointer(ASTType):
 
 
 def const_pointer(pointee: ASTType) -> pointer:
+    """Read-only pointer ``const T*`` (accepts read-only buffers; rejects ``store()``)."""
     return pointer(pointee, readonly=True)
 
 
@@ -781,6 +846,8 @@ class _CStringType(ASTType):
 
 
 class array(ASTType):
+    """Fixed-length homogeneous array type ``T[length]``."""
+
     def __init__(self, element: ASTType, length: int) -> None:
         self.element = element
         self.length = length
@@ -801,6 +868,8 @@ class array(ASTType):
 
 
 class struct(ASTType):
+    """Anonymous aggregate type ``{T0, T1, ...}`` marshaled as Python tuples across C-ABI."""
+
     def __init__(self, field_types: Sequence[ASTType]) -> None:
         self.types = list(field_types)
 
@@ -848,6 +917,8 @@ class _UnresolvedPayloadType(ASTType):
 
 
 class func_type(ASTType):
+    """First-class C-ABI / Python callback function pointer type."""
+
     def __init__(self, return_type: ASTType, param_types: Sequence[ASTType]) -> None:
         self.return_type = return_type
         self.param_types = tuple(param_types)
@@ -905,6 +976,8 @@ cstring = _CStringType()
 
 
 class MonadType(ASTType):
+    """Nominal tagged-struct type supporting monadic ``let`` short-circuit propagation."""
+
     monad_family: str
     value_type: ASTType
     fields: list[ASTType]
@@ -943,6 +1016,8 @@ class MonadType(ASTType):
 
 
 class status_or(MonadType):
+    """Fallible result monad ``StatusOr[T]`` carrying ``int32_t`` status (0 == OK) and payload."""
+
     def __init__(self, value_type: ASTType = void_t) -> None:
         is_empty = isinstance(value_type, (_VoidType, _UnresolvedPayloadType))
         fields = [status_t] if is_empty else [status_t, value_type]
@@ -950,6 +1025,8 @@ class status_or(MonadType):
 
 
 class maybe(MonadType):
+    """Optional result monad ``Maybe[T]`` carrying ``bool_t`` presence flag and payload."""
+
     def __init__(self, value_type: ASTType = void_t) -> None:
         is_empty = isinstance(value_type, (_VoidType, _UnresolvedPayloadType))
         fields = [bool_t] if is_empty else [bool_t, value_type]

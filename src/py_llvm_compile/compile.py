@@ -1089,14 +1089,17 @@ class Compiler:
 
     @property
     def last_ir(self) -> str | None:
+        """Optimized LLVM IR string of the most recently linked compilation unit."""
         return self.context.last_ir
 
     def dump_ir(self) -> None:
+        """Print ``last_ir`` to stdout."""
         self.context.dump_ir()
 
     def register_type_handler(
         self, type_key: str, handler: Callable[[tuple[Any, ...]], Any]
     ) -> None:
+        """Register a Python return handler for a monad family or specific ``str(MonadType)``."""
         self.context.register_type_handler(type_key, handler)
 
     def register_callback(
@@ -1106,6 +1109,7 @@ class Compiler:
         return_type: ASTType,
         param_types: Sequence[ASTType],
     ) -> extern:
+        """Register a named Python callable in ORC LLJIT and return its ``extern`` AST node."""
         return self.context.register_callback(name, py_fn, return_type, param_types)
 
     def _compile_entry(
@@ -1126,6 +1130,7 @@ class Compiler:
         return fn, my_fun, arg_ast_types, arg_ir_types, arg_order, rt_ast, rt_ir
 
     def compile(self, expr: expression, var_types: Mapping[str, ASTType]) -> CompiledFunction:
+        """Compile ``expr`` into a keyword-argument callable ``fn(**kwargs)``."""
         fn, my_fun, arg_ast_types, arg_ir_types, arg_order, rt_ast, rt_ir = self._compile_entry(
             expr, list(var_types.items())
         )
@@ -1141,6 +1146,7 @@ class Compiler:
     def compile_ordered(
         self, expr: expression, var_types: Sequence[tuple[str, ASTType]]
     ) -> CompiledOrderedFunction:
+        """Compile ``expr`` into a positional-argument callable ``fn(*args)``."""
         fn, my_fun, arg_ast_types, arg_ir_types, _arg_order, rt_ast, rt_ir = self._compile_entry(
             expr, var_types
         )
@@ -1154,6 +1160,7 @@ class Compiler:
         )
 
     def compile_closed(self, expr: expression, name: str = "fun_$") -> Callable[..., Any]:
+        """Compile a zero-parameter closed ``expr`` into a ``fn()`` callable."""
         unit = self.context.new_unit()
         tv = TypeDeductionVisitor({})
         my_fun, rt_ast = _compile_ir_function(unit, name, expr, tv, [], [], unique=True)
@@ -1164,18 +1171,22 @@ _default_compiler = Compiler()
 
 
 def llvm_compile(expr: expression, var_types: Mapping[str, ASTType]) -> CompiledFunction:
+    """Compile ``expr`` with keyword arguments using the default module ``Compiler``."""
     return _default_compiler.compile(expr, var_types)
 
 
 def llvm_compile_ordered(
     expr: expression, var_types: Sequence[tuple[str, ASTType]]
 ) -> CompiledOrderedFunction:
+    """Compile ``expr`` with positional arguments using the default module ``Compiler``."""
     return _default_compiler.compile_ordered(expr, var_types)
 
 
 def llvm_compile_closed(expr: expression, name: str = "fun_$") -> Callable[..., Any]:
+    """Compile a closed zero-argument ``expr`` using the default module ``Compiler``."""
     return _default_compiler.compile_closed(expr, name=name)
 
 
 def llvm_dump_module() -> None:
+    """Print the last optimized LLVM IR module from the default ``Compiler``."""
     _default_compiler.dump_ir()

@@ -7,6 +7,14 @@
 # the Free Software Foundation, either version 3 of the License, or
 # (at your option) any later version.
 
+"""Expression-oriented LLVM ORC LLJIT compiler DSL for Python.
+
+Provides an embedded Python AST for building native functions with static type
+deduction, tail-call optimization, multi-value structs, pluggable monadic error
+propagation (``StatusOr`` and ``Maybe``), zero-copy Buffer Protocol marshaling,
+and bidirectional Python callbacks.
+"""
+
 from .ast import (
     ASTType,
     ASTVisitor,
