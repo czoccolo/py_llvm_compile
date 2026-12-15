@@ -20,9 +20,12 @@ from py_llvm_compile import (
     nothing,
     ok,
     pointer,
+    status_or,
     store,
     struct,
     struct_val,
+    uint8_t,
+    uint32_t,
     variable,
 )
 
@@ -427,6 +430,13 @@ def test_status_or_err_zero_and_out_of_range():
     assert exc_bool.value.code == 1
     assert evaluate(expr_bool_err, {"b": True}).fields == (1, None)
 
+    # Unsigned uint8_t error code zero-extends rather than sign-extending
+    u = variable("u")
+    fn_u8_err = compiler.compile_ordered(err(u, int32_t), [("u", uint8_t)])
+    with pytest.raises(LLVMStatusError) as exc_u8:
+        fn_u8_err(200)
+    assert exc_u8.value.code == 200
+
 
 def test_lambda_rejects_outer_local_capture():
     compiler = Compiler()
@@ -520,3 +530,17 @@ def test_deep_expression_compiles_linearly():
         chain = chain + 1
     fn_chain = compiler.compile_ordered(chain, [("x", int32_t)])
     assert fn_chain(5) == 305
+
+
+def test_monad_type_handler_distinguishes_signed_and_unsigned():
+    # M7: type handlers keyed by str(MonadType) distinguish StatusOr[int32_t] vs StatusOr[uint32_t]
+    compiler = Compiler()
+    compiler.register_type_handler(str(status_or(int32_t)), lambda fields: ("signed", fields[1]))
+    compiler.register_type_handler(str(status_or(uint32_t)), lambda fields: ("unsigned", fields[1]))
+
+    x = variable("x")
+    fn_s = compiler.compile_ordered(ok(x), [("x", int32_t)])
+    fn_u = compiler.compile_ordered(ok(x), [("x", uint32_t)])
+
+    assert fn_s(-5) == ("signed", -5)
+    assert fn_u(3_000_000_000) == ("unsigned", 3_000_000_000)

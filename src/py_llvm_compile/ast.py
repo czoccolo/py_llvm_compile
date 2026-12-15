@@ -637,13 +637,16 @@ def evaluate(
 
 
 class TypeVisitor(Generic[T]):
-    def integer(self, bits: int) -> T:
+    def integer(self, bits: int, signed: bool = True) -> T:
         raise NotImplementedError
 
     def real(self, bits: int) -> T:
         raise NotImplementedError
 
-    def pointer(self, elem_type: ASTType) -> T:
+    def pointer(self, elem_type: ASTType, readonly: bool = False) -> T:
+        raise NotImplementedError
+
+    def cstring(self) -> T:
         raise NotImplementedError
 
     def array(self, elem_type: ASTType, length: int) -> T:
@@ -657,6 +660,12 @@ class TypeVisitor(Generic[T]):
 
     def monad(self, monad_type: MonadType) -> T:
         raise NotImplementedError
+
+    def func(self, return_type: ASTType, param_types: Sequence[ASTType]) -> T:
+        raise NotImplementedError
+
+    def internal_func(self, return_type: ASTType, param_types: Sequence[ASTType]) -> T:
+        return self.func(return_type, param_types)
 
 
 class ASTType:
@@ -674,21 +683,35 @@ class ASTType:
 
 
 class integer(ASTType):
-    def __init__(self, bits: int = 32) -> None:
+    def __init__(self, bits: int = 32, signed: bool = True) -> None:
         self.bits = bits
+        self.signed = False if bits == 1 else signed
 
     def __call__(self, value: Any) -> int:
         if self.bits == 1:
             return 1 if value else 0
         masked = int(value) & ((1 << self.bits) - 1)
+        if not self.signed:
+            return masked
         sign_bit = 1 << (self.bits - 1)
         return (masked ^ sign_bit) - sign_bit
 
     def __str__(self) -> str:
-        return "bool_t" if self.bits == 1 else f"int{self.bits}_t"
+        if self.bits == 1:
+            return "bool_t"
+        prefix = "int" if self.signed else "uint"
+        return f"{prefix}{self.bits}_t"
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, integer):
+            return NotImplemented
+        return self.bits == other.bits and self.signed == other.signed
+
+    def __hash__(self) -> int:
+        return hash((integer, self.bits, self.signed))
 
     def _accept(self, visitor: TypeVisitor[T]) -> T:
-        return visitor.integer(self.bits)
+        return visitor.integer(self.bits, self.signed)
 
 
 class real(ASTType):
@@ -705,19 +728,56 @@ class real(ASTType):
             return "double_t"
         return f"real_{self.bits}_t"
 
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, real):
+            return NotImplemented
+        return self.bits == other.bits
+
+    def __hash__(self) -> int:
+        return hash((real, self.bits))
+
     def _accept(self, visitor: TypeVisitor[T]) -> T:
         return visitor.real(self.bits)
 
 
 class pointer(ASTType):
-    def __init__(self, pointee: ASTType) -> None:
+    def __init__(self, pointee: ASTType, readonly: bool = False) -> None:
         self.element = pointee
+        self.readonly = readonly
 
     def __str__(self) -> str:
+        if self.readonly:
+            return f"const {self.element}*"
         return f"{self.element}*"
 
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, pointer):
+            return NotImplemented
+        return self.element == other.element and self.readonly == other.readonly
+
+    def __hash__(self) -> int:
+        return hash((pointer, self.element, self.readonly))
+
     def _accept(self, visitor: TypeVisitor[T]) -> T:
-        return visitor.pointer(self.element)
+        return visitor.pointer(self.element, self.readonly)
+
+
+def const_pointer(pointee: ASTType) -> pointer:
+    return pointer(pointee, readonly=True)
+
+
+class _CStringType(ASTType):
+    def __str__(self) -> str:
+        return "cstring"
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _CStringType)
+
+    def __hash__(self) -> int:
+        return hash(_CStringType)
+
+    def _accept(self, visitor: TypeVisitor[T]) -> T:
+        return visitor.cstring()
 
 
 class array(ASTType):
@@ -727,6 +787,14 @@ class array(ASTType):
 
     def __str__(self) -> str:
         return f"{self.element}[{self.length}]"
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, array):
+            return NotImplemented
+        return self.element == other.element and self.length == other.length
+
+    def __hash__(self) -> int:
+        return hash((array, self.element, self.length))
 
     def _accept(self, visitor: TypeVisitor[T]) -> T:
         return visitor.array(self.element, self.length)
@@ -742,6 +810,14 @@ class struct(ASTType):
     def __str__(self) -> str:
         return str(self.types)
 
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, struct):
+            return NotImplemented
+        return self.types == other.types
+
+    def __hash__(self) -> int:
+        return hash((struct, tuple(self.types)))
+
     def _accept(self, visitor: TypeVisitor[T]) -> T:
         return visitor.struct(self.types)
 
@@ -750,19 +826,82 @@ class _VoidType(ASTType):
     def __str__(self) -> str:
         return "void_t"
 
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _VoidType)
+
+    def __hash__(self) -> int:
+        return hash(_VoidType)
+
     def _accept(self, visitor: TypeVisitor[T]) -> T:
         return visitor.void()
 
 
+class _UnresolvedPayloadType(ASTType):
+    def __str__(self) -> str:
+        return "_unresolved_t"
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _UnresolvedPayloadType)
+
+    def __hash__(self) -> int:
+        return hash(_UnresolvedPayloadType)
+
+
+class func_type(ASTType):
+    def __init__(self, return_type: ASTType, param_types: Sequence[ASTType]) -> None:
+        self.return_type = return_type
+        self.param_types = tuple(param_types)
+
+    def __str__(self) -> str:
+        return f"func_type({self.return_type}, {list(self.param_types)})"
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, func_type):
+            return NotImplemented
+        return self.return_type == other.return_type and self.param_types == other.param_types
+
+    def __hash__(self) -> int:
+        return hash((func_type, self.return_type, self.param_types))
+
+    def _accept(self, visitor: TypeVisitor[T]) -> T:
+        return visitor.func(self.return_type, self.param_types)
+
+
+class _InternalFuncType(ASTType):
+    def __init__(self, return_type: ASTType, param_types: Sequence[ASTType]) -> None:
+        self.return_type = return_type
+        self.param_types = tuple(param_types)
+
+    def __str__(self) -> str:
+        return f"fn({list(self.param_types)})->{self.return_type}"
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, _InternalFuncType):
+            return NotImplemented
+        return self.return_type == other.return_type and self.param_types == other.param_types
+
+    def __hash__(self) -> int:
+        return hash((_InternalFuncType, self.return_type, self.param_types))
+
+    def _accept(self, visitor: TypeVisitor[T]) -> T:
+        return visitor.internal_func(self.return_type, self.param_types)
+
+
 void_t = _VoidType()
-bool_t = integer(1)
-int8_t = integer(8)
-int32_t = integer(32)
-int64_t = integer(64)
+_unresolved_t = _UnresolvedPayloadType()
+bool_t = integer(1, signed=False)
+int8_t = integer(8, signed=True)
+int16_t = integer(16, signed=True)
+int32_t = integer(32, signed=True)
+int64_t = integer(64, signed=True)
+uint8_t = integer(8, signed=False)
+uint16_t = integer(16, signed=False)
+uint32_t = integer(32, signed=False)
+uint64_t = integer(64, signed=False)
 status_t = int32_t
 float_t = real(32)
 double_t = real(64)
-cstring = pointer(int8_t)
+cstring = _CStringType()
 
 
 class MonadType(ASTType):
@@ -782,10 +921,22 @@ class MonadType(ASTType):
 
     @property
     def is_void_payload(self) -> bool:
-        return isinstance(self.value_type, _VoidType)
+        return isinstance(self.value_type, (_VoidType, _UnresolvedPayloadType))
+
+    @property
+    def is_unresolved_payload(self) -> bool:
+        return isinstance(self.value_type, _UnresolvedPayloadType)
 
     def __str__(self) -> str:
         return f"{self.monad_family}[{self.value_type}]"
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, MonadType):
+            return NotImplemented
+        return self.monad_family == other.monad_family and self.value_type == other.value_type
+
+    def __hash__(self) -> int:
+        return hash((MonadType, self.monad_family, self.value_type))
 
     def _accept(self, visitor: TypeVisitor[T]) -> T:
         return visitor.monad(self)
@@ -793,11 +944,13 @@ class MonadType(ASTType):
 
 class status_or(MonadType):
     def __init__(self, value_type: ASTType = void_t) -> None:
-        fields = [status_t] if isinstance(value_type, _VoidType) else [status_t, value_type]
+        is_empty = isinstance(value_type, (_VoidType, _UnresolvedPayloadType))
+        fields = [status_t] if is_empty else [status_t, value_type]
         super().__init__("StatusOr", value_type, fields)
 
 
 class maybe(MonadType):
     def __init__(self, value_type: ASTType = void_t) -> None:
-        fields = [bool_t] if isinstance(value_type, _VoidType) else [bool_t, value_type]
+        is_empty = isinstance(value_type, (_VoidType, _UnresolvedPayloadType))
+        fields = [bool_t] if is_empty else [bool_t, value_type]
         super().__init__("Maybe", value_type, fields)
