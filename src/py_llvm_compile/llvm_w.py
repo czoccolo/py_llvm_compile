@@ -30,12 +30,19 @@ llvm.initialize_native_asmprinter()
 
 _struct_ctypes_cache: dict[tuple[ir.Type, ...], type[ctypes.Structure]] = {}
 _monad_ir_types: dict[ir.IdentifiedStructType, tuple[str, ir.Type]] = {}
+_UNRESOLVED_PAYLOAD = ir.global_context.get_identified_type("_UnresolvedPayload")
+if _UNRESOLVED_PAYLOAD.is_opaque:
+    _UNRESOLVED_PAYLOAD.set_body()
 
 
 class LLVMStatusError(RuntimeError):
     """Raised when a JIT-compiled function returns a non-OK StatusOr status code."""
 
     def __init__(self, code: int) -> None:
+        if isinstance(code, bool) or not isinstance(code, int):
+            raise TypeError(f"Status code must be an int, got {type(code).__name__}")
+        if code == 0 or code < -(1 << 31) or code >= (1 << 31):
+            raise ValueError(f"Status code must be a non-zero int32, got {code}")
         self.code = code
         super().__init__(f"LLVM function failed with status code {code}")
 
@@ -49,6 +56,7 @@ class MonadDescriptor:
     emit_err: Callable[[EnhancedBuilder, ir.IdentifiedStructType, ir.Value | None], ir.Value]
     emit_propagate: Callable[[EnhancedBuilder, ir.Value, ir.IdentifiedStructType], ir.Value]
     default_python_handler: Callable[[tuple[Any, ...]], Any]
+    is_ok_tag: Callable[[Any], bool] | None = None
 
 
 _monad_registry: dict[str, MonadDescriptor] = {}
@@ -74,6 +82,10 @@ def llvm_is_struct(llvm_t: ir.Type) -> bool:
     return isinstance(llvm_t, ir.BaseStructType)
 
 
+def llvm_is_unresolved(llvm_t: ir.Type) -> bool:
+    return llvm_t == _UNRESOLVED_PAYLOAD
+
+
 def _status_or_is_ok(builder: EnhancedBuilder, val: ir.Value) -> ir.Value:
     code = builder.extract_value(val, 0, name="$status")
     return builder.icmp_signed("==", code, ir.Constant(ir.IntType(32), 0), name="$is_ok")
@@ -92,12 +104,17 @@ def _status_or_ok(
 def _status_or_err(
     builder: EnhancedBuilder, monad_ty: ir.IdentifiedStructType, code: ir.Value | None
 ) -> ir.Value:
-    code_val = (
-        ir.Constant(ir.IntType(32), 1)
-        if code is None
-        else builder.coerce(ir.IntType(32), code, "(status)")
-    )
-    agg: ir.Value = ir.Constant(monad_ty, ir.Undefined)
+    if code is None:
+        code_val: ir.Value = ir.Constant(ir.IntType(32), 1)
+    else:
+        coerced = builder.coerce(ir.IntType(32), code, "(status)")
+        is_zero = builder.icmp_signed(
+            "==", coerced, ir.Constant(ir.IntType(32), 0), name="$err_is_zero"
+        )
+        code_val = builder.select(
+            is_zero, ir.Constant(ir.IntType(32), 1), coerced, name="$err_code"
+        )
+    agg: ir.Value = ir.Constant(monad_ty, None)
     return builder.insert_value(agg, code_val, 0)
 
 
@@ -105,7 +122,7 @@ def _status_or_propagate(
     builder: EnhancedBuilder, val: ir.Value, target_ty: ir.IdentifiedStructType
 ) -> ir.Value:
     code = builder.extract_value(val, 0, name="$err_code")
-    agg: ir.Value = ir.Constant(target_ty, ir.Undefined)
+    agg: ir.Value = ir.Constant(target_ty, None)
     return builder.insert_value(agg, code, 0)
 
 
@@ -133,22 +150,22 @@ def _maybe_ok(
 def _maybe_err(
     builder: EnhancedBuilder, monad_ty: ir.IdentifiedStructType, code: ir.Value | None
 ) -> ir.Value:
-    agg: ir.Value = ir.Constant(monad_ty, ir.Undefined)
+    agg: ir.Value = ir.Constant(monad_ty, None)
     return builder.insert_value(agg, ir.Constant(ir.IntType(1), 0), 0)
 
 
 def _maybe_propagate(
     builder: EnhancedBuilder, val: ir.Value, target_ty: ir.IdentifiedStructType
 ) -> ir.Value:
-    agg: ir.Value = ir.Constant(target_ty, ir.Undefined)
+    agg: ir.Value = ir.Constant(target_ty, None)
     return builder.insert_value(agg, ir.Constant(ir.IntType(1), 0), 0)
 
 
 def _maybe_python_handler(fields: tuple[Any, ...]) -> Any:
-    present = fields[0]
-    if not present:
-        return None
-    return fields[1] if len(fields) > 1 else None
+    present = bool(fields[0])
+    if len(fields) == 1:
+        return present
+    return fields[1] if present else None
 
 
 register_monad(
@@ -160,6 +177,7 @@ register_monad(
         emit_err=_status_or_err,
         emit_propagate=_status_or_propagate,
         default_python_handler=_status_or_python_handler,
+        is_ok_tag=lambda tag: tag == 0,
     )
 )
 register_monad(
@@ -171,6 +189,7 @@ register_monad(
         emit_err=_maybe_err,
         emit_propagate=_maybe_propagate,
         default_python_handler=_maybe_python_handler,
+        is_ok_tag=bool,
     )
 )
 
@@ -193,6 +212,10 @@ class LLVMType:
         return ir.VoidType()
 
     @staticmethod
+    def unresolved_payload() -> ir.IdentifiedStructType:
+        return _UNRESOLVED_PAYLOAD
+
+    @staticmethod
     def pointer(pointee: ir.Type) -> ir.PointerType:
         return ir.PointerType(pointee)
 
@@ -211,10 +234,15 @@ class LLVMType:
     @staticmethod
     def monad(family: str, value_ir_type: ir.Type) -> ir.IdentifiedStructType:
         desc = get_monad_descriptor(family)
-        name = f"{family}.{value_ir_type}"
+        val_key = (
+            value_ir_type.name
+            if isinstance(value_ir_type, ir.IdentifiedStructType)
+            else str(value_ir_type)
+        )
+        name = f"{family}.{val_key}"
         sty = ir.global_context.get_identified_type(name)
         if sty.is_opaque:
-            if isinstance(value_ir_type, ir.VoidType):
+            if isinstance(value_ir_type, ir.VoidType) or llvm_is_unresolved(value_ir_type):
                 sty.set_body(desc.tag_type)
             else:
                 sty.set_body(desc.tag_type, value_ir_type)
@@ -329,6 +357,7 @@ class LLVMContext:
         self.type_handlers: dict[str, Callable[[tuple[Any, ...]], Any]] = {
             family: desc.default_python_handler for family, desc in _monad_registry.items()
         }
+        self._funptr_trampoline_cache: dict[tuple[ir.FunctionType, int], Callable[..., Any]] = {}
 
     def register_type_handler(
         self, type_key: str, handler: Callable[[tuple[Any, ...]], Any]
@@ -383,33 +412,53 @@ class LLVMContext:
 
     def compile_funptr(self, unit: CompilationUnit, llvm_fun: ir.Function) -> Callable[..., Any]:
         fn_ty = llvm_type_fun(llvm_fun.type)
-        if isinstance(fn_ty.return_type, ir.BaseStructType):
-            tramp = _make_struct_trampoline(unit, llvm_fun)
+        if _needs_c_abi_trampoline(fn_ty):
+            tramp = _make_c_abi_trampoline(unit, llvm_fun, fn_ty)
             addr, tracker = self.link_unit(unit, tramp)
-            struct_cls = ctypes_type(fn_ty.return_type)
-            cproto = ctypes.CFUNCTYPE(
-                None,
-                *(ctypes_type(t) for t in fn_ty.args),
-                ctypes.POINTER(struct_cls),
+            return _wrap_c_abi_trampoline(
+                fn_ty,
+                addr,
+                keepalive=(self, tracker),
+                type_handlers=self.type_handlers,
+                context=self,
             )
-            cfunc = cproto(addr)
-            arg_types = tuple(fn_ty.args)
-            ret_type = fn_ty.return_type
-            keepalive = (self, tracker)
-
-            def struct_wrapper(*args: Any) -> Any:
-                cargs = [_to_ctypes_arg(t, a) for t, a in zip(arg_types, args, strict=True)]
-                out = struct_cls()
-                cfunc(*cargs, ctypes.byref(out))
-                return _from_ctypes_result(
-                    ret_type, out, keepalive=keepalive, type_handlers=self.type_handlers
-                )
-
-            struct_wrapper._jit_keepalive = keepalive  # type: ignore[attr-defined]
-            return struct_wrapper
 
         addr, tracker = self.link_unit(unit, llvm_fun)
-        return llvm_funptr(fn_ty, addr, keepalive=(self, tracker), type_handlers=self.type_handlers)
+        return llvm_funptr(
+            fn_ty,
+            addr,
+            keepalive=(self, tracker),
+            type_handlers=self.type_handlers,
+            context=self,
+        )
+
+    def wrap_returned_funptr(
+        self,
+        fn_ty: ir.FunctionType,
+        addr: int,
+        keepalive: Any = None,
+        type_handlers: Mapping[str, Callable[[tuple[Any, ...]], Any]] | None = None,
+    ) -> Callable[..., Any]:
+        active_handlers = self.type_handlers if type_handlers is None else type_handlers
+        if not _needs_c_abi_trampoline(fn_ty):
+            return llvm_funptr(
+                fn_ty, addr, keepalive=keepalive, type_handlers=active_handlers, context=self
+            )
+        cache_key = (fn_ty, addr)
+        if cache_key in self._funptr_trampoline_cache:
+            return self._funptr_trampoline_cache[cache_key]
+        unit = self.new_unit()
+        tramp = _make_indirect_c_abi_trampoline(unit, addr, fn_ty)
+        tramp_addr, tracker = self.link_unit(unit, tramp)
+        wrapped = _wrap_c_abi_trampoline(
+            fn_ty,
+            tramp_addr,
+            keepalive=(self, tracker, keepalive),
+            type_handlers=active_handlers,
+            context=self,
+        )
+        self._funptr_trampoline_cache[cache_key] = wrapped
+        return wrapped
 
 
 def llvm_type(py_t: type[Any], py_v: Any = None) -> ir.Type:
@@ -524,7 +573,31 @@ def ctypes_type(llvm_t: ir.Type) -> Any:
     raise TypeError(f"Cannot convert llvm type {llvm_t} to ctypes")
 
 
-def _to_ctypes_arg(llvm_t: ir.Type, py_v: Any) -> Any:
+def _pack_ctypes_struct(llvm_t: ir.BaseStructType, py_v: Any) -> ctypes.Structure:
+    struct_cls = ctypes_type(llvm_t)
+    if isinstance(py_v, struct_cls):
+        return py_v
+    if isinstance(py_v, Sequence) and not isinstance(py_v, (str, bytes, bytearray)):
+        if len(py_v) != len(llvm_t.elements):
+            raise TypeError(
+                f"Expected {len(llvm_t.elements)} fields for struct {llvm_t}, got {len(py_v)}"
+            )
+        packed_fields = [
+            _pack_ctypes_struct(el_t, el_v)
+            if isinstance(el_t, ir.BaseStructType)
+            else _to_ctypes_arg(el_t, el_v)
+            for el_t, el_v in zip(llvm_t.elements, py_v, strict=True)
+        ]
+        return struct_cls(*packed_fields)
+    raise TypeError(
+        f"Expected {struct_cls.__name__} or tuple for {llvm_t}, got {type(py_v).__name__}"
+    )
+
+
+def _to_ctypes_arg(llvm_t: ir.Type, py_v: Any, byref_structs: bool = False) -> Any:
+    if isinstance(llvm_t, ir.BaseStructType):
+        packed = _pack_ctypes_struct(llvm_t, py_v)
+        return ctypes.byref(packed) if byref_structs else packed
     if isinstance(llvm_t, ir.PointerType):
         pointee = llvm_t.pointee
         if pointee == LLVMType.int(8):
@@ -551,30 +624,65 @@ def _from_ctypes_result(
     res: Any,
     keepalive: Any = None,
     type_handlers: Mapping[str, Callable[[tuple[Any, ...]], Any]] | None = None,
+    context: LLVMContext | None = None,
 ) -> Any:
     if llvm_t == LLVMType.pointer(LLVMType.int(8)):
         if isinstance(res, bytes):
             return res.decode("utf-8")
         return res
     if isinstance(llvm_t, ir.BaseStructType):
-        fields = tuple(
-            _from_ctypes_result(
-                el_t, getattr(res, f"f{i}"), keepalive=keepalive, type_handlers=type_handlers
+        monad_info = llvm_monad_info(llvm_t)
+        if monad_info is not None:
+            desc = get_monad_descriptor(monad_info[0])
+            tag = _from_ctypes_result(
+                llvm_t.elements[0],
+                res.f0,
+                keepalive=keepalive,
+                type_handlers=type_handlers,
+                context=context,
             )
-            for i, el_t in enumerate(llvm_t.elements)
-        )
+            if len(llvm_t.elements) > 1:
+                if desc.is_ok_tag is not None and not desc.is_ok_tag(tag):
+                    fields: tuple[Any, ...] = (tag, None)
+                else:
+                    payload = _from_ctypes_result(
+                        llvm_t.elements[1],
+                        res.f1,
+                        keepalive=keepalive,
+                        type_handlers=type_handlers,
+                        context=context,
+                    )
+                    fields = (tag, payload)
+            else:
+                fields = (tag,)
+        else:
+            fields = tuple(
+                _from_ctypes_result(
+                    el_t,
+                    getattr(res, f"f{i}"),
+                    keepalive=keepalive,
+                    type_handlers=type_handlers,
+                    context=context,
+                )
+                for i, el_t in enumerate(llvm_t.elements)
+            )
         if type_handlers is not None and isinstance(llvm_t, ir.IdentifiedStructType):
             if llvm_t.name in type_handlers:
                 return type_handlers[llvm_t.name](fields)
-            info = llvm_monad_info(llvm_t)
-            if info is not None and info[0] in type_handlers:
-                return type_handlers[info[0]](fields)
+            if monad_info is not None and monad_info[0] in type_handlers:
+                return type_handlers[monad_info[0]](fields)
         return fields
     if llvm_is_pointer(llvm_t):
         try:
             rt = llvm_type_fun(llvm_t)
         except TypeError:
             return res
+        if not res:
+            return None
+        if context is not None:
+            return context.wrap_returned_funptr(
+                rt, res, keepalive=keepalive, type_handlers=type_handlers
+            )
         return llvm_funptr(rt, res, keepalive=keepalive, type_handlers=type_handlers)
     return res
 
@@ -596,6 +704,7 @@ def llvm_funptr(
     ptr: int,
     keepalive: Any = None,
     type_handlers: Mapping[str, Callable[[tuple[Any, ...]], Any]] | None = None,
+    context: LLVMContext | None = None,
 ) -> Callable[..., Any]:
     cproto = ctypes.CFUNCTYPE(
         ctypes_type(llvm_t.return_type),
@@ -608,24 +717,138 @@ def llvm_funptr(
     def wrapper(*args: Any) -> Any:
         cargs = [_to_ctypes_arg(t, a) for t, a in zip(arg_types, args, strict=True)]
         res = cfunc(*cargs)
-        return _from_ctypes_result(ret_type, res, keepalive=keepalive, type_handlers=type_handlers)
+        return _from_ctypes_result(
+            ret_type,
+            res,
+            keepalive=keepalive,
+            type_handlers=type_handlers,
+            context=context,
+        )
 
     wrapper._jit_keepalive = keepalive  # type: ignore[attr-defined]
     return wrapper
 
 
-def _make_struct_trampoline(unit: CompilationUnit, llvm_fun: ir.Function) -> ir.Function:
-    fn_ty = llvm_type_fun(llvm_fun.type)
-    ret_ty = fn_ty.return_type
-    tramp_ty = LLVMType.function(LLVMType.void(), [*fn_ty.args, LLVMType.pointer(ret_ty)])
-    tramp_name = unit.module.get_unique_name(f"{llvm_fun.name}__sret")
-    tramp = unit.add_function(tramp_ty, tramp_name)
+def _needs_c_abi_trampoline(fn_ty: ir.FunctionType) -> bool:
+    return isinstance(fn_ty.return_type, ir.BaseStructType) or any(
+        isinstance(arg_t, ir.BaseStructType) for arg_t in fn_ty.args
+    )
+
+
+def _emit_c_abi_trampoline_body(
+    tramp: ir.Function,
+    fn_ty: ir.FunctionType,
+    make_callee: Callable[[ir.IRBuilder], ir.Value],
+) -> None:
+    for i, arg_t in enumerate(fn_ty.args):
+        if isinstance(arg_t, ir.BaseStructType):
+            tramp.args[i].add_attribute("captures(none)")
+    has_sret = isinstance(fn_ty.return_type, ir.BaseStructType)
+    if has_sret:
+        tramp.args[-1].add_attribute("captures(none)")
+
     bb = tramp.append_basic_block("entry")
     builder = ir.IRBuilder(bb)
-    res = builder.call(llvm_fun, list(tramp.args[:-1]))
-    builder.store(res, tramp.args[-1])
-    builder.ret_void()
+    call_args = [
+        builder.load(tramp.args[i]) if isinstance(arg_t, ir.BaseStructType) else tramp.args[i]
+        for i, arg_t in enumerate(fn_ty.args)
+    ]
+    callee = make_callee(builder)
+    res = builder.call(callee, call_args)
+    if has_sret:
+        builder.store(res, tramp.args[-1])
+        builder.ret_void()
+    elif isinstance(fn_ty.return_type, ir.VoidType):
+        builder.ret_void()
+    else:
+        builder.ret(res)
+
+
+def _c_abi_trampoline_type(fn_ty: ir.FunctionType) -> ir.FunctionType:
+    param_tys = [LLVMType.pointer(t) if isinstance(t, ir.BaseStructType) else t for t in fn_ty.args]
+    if isinstance(fn_ty.return_type, ir.BaseStructType):
+        return LLVMType.function(LLVMType.void(), [*param_tys, LLVMType.pointer(fn_ty.return_type)])
+    return LLVMType.function(fn_ty.return_type, param_tys)
+
+
+def _make_c_abi_trampoline(
+    unit: CompilationUnit, llvm_fun: ir.Function, fn_ty: ir.FunctionType
+) -> ir.Function:
+    tramp_ty = _c_abi_trampoline_type(fn_ty)
+    tramp_name = unit.module.get_unique_name(f"{llvm_fun.name}__c_abi")
+    tramp = unit.add_function(tramp_ty, tramp_name)
+    _emit_c_abi_trampoline_body(tramp, fn_ty, lambda _b: llvm_fun)
     return tramp
+
+
+def _make_indirect_c_abi_trampoline(
+    unit: CompilationUnit, addr: int, fn_ty: ir.FunctionType
+) -> ir.Function:
+    tramp_ty = _c_abi_trampoline_type(fn_ty)
+    tramp_name = unit.module.get_unique_name("fnptr__c_abi")
+    tramp = unit.add_function(tramp_ty, tramp_name)
+    ptr_ty = LLVMType.pointer(fn_ty)
+    addr_const = ir.Constant(LLVMType.int(64), addr)
+    _emit_c_abi_trampoline_body(tramp, fn_ty, lambda b: b.inttoptr(addr_const, ptr_ty))
+    return tramp
+
+
+def _wrap_c_abi_trampoline(
+    fn_ty: ir.FunctionType,
+    addr: int,
+    keepalive: Any,
+    type_handlers: Mapping[str, Callable[[tuple[Any, ...]], Any]] | None,
+    context: LLVMContext | None,
+) -> Callable[..., Any]:
+    c_param_types = [
+        ctypes.POINTER(ctypes_type(t)) if isinstance(t, ir.BaseStructType) else ctypes_type(t)
+        for t in fn_ty.args
+    ]
+    arg_types = tuple(fn_ty.args)
+    ret_type = fn_ty.return_type
+    has_sret = isinstance(ret_type, ir.BaseStructType)
+
+    if has_sret:
+        out_struct_cls = ctypes_type(ret_type)
+        cproto = ctypes.CFUNCTYPE(None, *c_param_types, ctypes.POINTER(out_struct_cls))
+        cfunc = cproto(addr)
+
+        def sret_wrapper(*args: Any) -> Any:
+            cargs = [
+                _to_ctypes_arg(t, a, byref_structs=True)
+                for t, a in zip(arg_types, args, strict=True)
+            ]
+            out = out_struct_cls()
+            cfunc(*cargs, ctypes.byref(out))
+            return _from_ctypes_result(
+                ret_type,
+                out,
+                keepalive=keepalive,
+                type_handlers=type_handlers,
+                context=context,
+            )
+
+        sret_wrapper._jit_keepalive = keepalive  # type: ignore[attr-defined]
+        return sret_wrapper
+
+    cproto = ctypes.CFUNCTYPE(ctypes_type(ret_type), *c_param_types)
+    cfunc = cproto(addr)
+
+    def arg_tramp_wrapper(*args: Any) -> Any:
+        cargs = [
+            _to_ctypes_arg(t, a, byref_structs=True) for t, a in zip(arg_types, args, strict=True)
+        ]
+        res = cfunc(*cargs)
+        return _from_ctypes_result(
+            ret_type,
+            res,
+            keepalive=keepalive,
+            type_handlers=type_handlers,
+            context=context,
+        )
+
+    arg_tramp_wrapper._jit_keepalive = keepalive  # type: ignore[attr-defined]
+    return arg_tramp_wrapper
 
 
 class EnhancedBuilder(ir.IRBuilder):
@@ -645,14 +868,18 @@ class EnhancedBuilder(ir.IRBuilder):
         if isinstance(llvm_t, ir.IntType):
             if isinstance(llvm_v.type, ir.IntType):
                 if llvm_v.type.width <= llvm_t.width:
-                    return self.sext(llvm_v, llvm_t, name=name)
+                    if llvm_v.type.width > 1:
+                        return self.sext(llvm_v, llvm_t, name=name)
+                    return self.zext(llvm_v, llvm_t, name=name)
                 return self.trunc(llvm_v, llvm_t, name=name)
             if llvm_is_number(llvm_v.type):
                 return self.fptosi(llvm_v, llvm_t, name=name)
             return llvm_v
         if llvm_is_number(llvm_t):
             if llvm_is_int(llvm_v.type):
-                return self.sitofp(llvm_v, llvm_t, name=name)
+                if llvm_v.type.width > 1:
+                    return self.sitofp(llvm_v, llvm_t, name=name)
+                return self.uitofp(llvm_v, llvm_t, name=name)
             if llvm_is_number(llvm_v.type):
                 if isinstance(llvm_t, ir.DoubleType) and isinstance(llvm_v.type, ir.FloatType):
                     return self.fpext(llvm_v, llvm_t, name=name)
@@ -668,14 +895,26 @@ class EnhancedBuilder(ir.IRBuilder):
         src_monad = llvm_monad_info(llvm_v.type)
         if dst_monad is not None and src_monad is not None and dst_monad[0] == src_monad[0]:
             assert isinstance(llvm_t, ir.IdentifiedStructType)
-            if isinstance(src_monad[1], ir.VoidType):
+            if llvm_is_unresolved(src_monad[1]):
                 return get_monad_descriptor(dst_monad[0]).emit_propagate(self, llvm_v, llvm_t)
+            if isinstance(src_monad[1], ir.VoidType) or isinstance(dst_monad[1], ir.VoidType):
+                raise TypeError(f"Cannot convert {llvm_v.type} to {llvm_t}")
             # Coerce payload between compatible monad types (e.g. StatusOr<i32> -> StatusOr<double>)
             tag = self.extract_value(llvm_v, 0)
             payload = self.coerce(dst_monad[1], self.extract_value(llvm_v, 1), name=name)
             agg: ir.Value = ir.Constant(llvm_t, ir.Undefined)
             agg = self.insert_value(agg, tag, 0)
             return self.insert_value(agg, payload, 1)
+        if (
+            isinstance(llvm_t, ir.LiteralStructType)
+            and isinstance(llvm_v.type, ir.LiteralStructType)
+            and len(llvm_t.elements) == len(llvm_v.type.elements)
+        ):
+            agg_s: ir.Value = ir.Constant(llvm_t, ir.Undefined)
+            for i, dst_el in enumerate(llvm_t.elements):
+                src_el = self.extract_value(llvm_v, i)
+                agg_s = self.insert_value(agg_s, self.coerce(dst_el, src_el, name=name), i)
+            return agg_s
         raise TypeError(f"Cannot convert {llvm_v.type} to {llvm_t}")
 
     def neg(self, llvm_v: ir.Value, name: str = "") -> ir.Value:

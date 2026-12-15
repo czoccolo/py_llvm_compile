@@ -425,11 +425,13 @@ class _EvalMonadVal:
         is_ok: bool,
         fields: tuple[Any, ...],
         value: Any,
+        has_value_type: bool = True,
     ) -> None:
         self.monad_family = monad_family
         self.is_ok = is_ok
         self.fields = fields
         self.value = value
+        self.has_value_type = has_value_type
 
     def __repr__(self) -> str:
         return f"{self.monad_family}{self.fields}"
@@ -530,21 +532,31 @@ class EvalVisitor(ASTVisitor[Any]):
         code: expression | None,
         value_type: ASTType | None,
     ) -> _EvalMonadVal:
+        has_vt = value_type is not None
         if monad_family == "StatusOr":
-            status_code = 1 if code is None else code._accept(self)
+            raw_code = 1 if code is None else int32_t(code._accept(self))
+            status_code = 1 if raw_code == 0 else raw_code
             fields: tuple[Any, ...] = (
                 (status_code,) if value_type is void_t else (status_code, None)
             )
-            return _EvalMonadVal(monad_family, False, fields, None)
+            return _EvalMonadVal(monad_family, False, fields, None, has_value_type=has_vt)
         if monad_family == "Maybe":
             fields = (False,) if value_type is void_t else (False, None)
-            return _EvalMonadVal(monad_family, False, fields, None)
+            return _EvalMonadVal(monad_family, False, fields, None, has_value_type=has_vt)
         raise TypeError(f"Unsupported monad family: {monad_family}")
 
     def visit_let(self, target: LetTarget, rhs: expression, body: expression) -> Any:
         val = rhs._accept(self)
         if isinstance(target, tuple):
-            fields = val.fields if isinstance(val, _EvalMonadVal) else val
+            if isinstance(val, _EvalMonadVal):
+                if not val.has_value_type and len(target) in (1, 2):
+                    fields: tuple[Any, ...] = (
+                        (val.fields[0],) if len(target) == 1 else (val.fields[0], None)
+                    )
+                else:
+                    fields = val.fields
+            else:
+                fields = val
             if len(fields) != len(target):
                 raise TypeError(
                     f"Cannot destructure {len(fields)} fields into {len(target)} variables"
@@ -668,7 +680,9 @@ class integer(ASTType):
     def __call__(self, value: Any) -> int:
         if self.bits == 1:
             return 1 if value else 0
-        return int(value) & ((1 << self.bits) - 1)
+        masked = int(value) & ((1 << self.bits) - 1)
+        sign_bit = 1 << (self.bits - 1)
+        return (masked ^ sign_bit) - sign_bit
 
     def __str__(self) -> str:
         return "bool_t" if self.bits == 1 else f"int{self.bits}_t"

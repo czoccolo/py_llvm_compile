@@ -5,7 +5,9 @@ import pytest
 from py_llvm_compile import (
     Compiler,
     LLVMStatusError,
+    bool_t,
     condition,
+    cstring,
     do,
     double_t,
     err,
@@ -19,6 +21,7 @@ from py_llvm_compile import (
     ok,
     pointer,
     store,
+    struct,
     struct_val,
     variable,
 )
@@ -235,3 +238,285 @@ def test_store_and_tail_recursive_monadic_loop():
     assert exc_info.value.code == 3
     assert list(bad_dst)[:2] == pytest.approx([2.0, 4.0])
     assert bad_dst[2] == pytest.approx(0.0)
+
+
+def test_recursive_monadic_bind_and_struct_destructuring():
+    compiler = Compiler()
+    x = variable("x")
+    f = variable("f")
+    r = variable("r")
+    a, b = variable("a"), variable("b")
+
+    # Non-tail recursive monadic factorial with negative input error
+    monadic_fact = fix(
+        f,
+        lamb(
+            [x],
+            [int32_t],
+            condition(
+                x < 0,
+                err(11),
+                condition(x == 0, ok(1), let(r, f(x - 1), ok(r * x))),
+            ),
+        ),
+    )
+    fact_fn = compiler.compile_ordered(monadic_fact(x), [("x", int32_t)])
+    assert fact_fn(0) == 1
+    assert fact_fn(6) == 720
+    with pytest.raises(LLVMStatusError) as exc_info:
+        fact_fn(-3)
+    assert exc_info.value.code == 11
+    assert evaluate(monadic_fact(x), {"x": 6}).value == 720
+    assert not evaluate(monadic_fact(x), {"x": -3}).is_ok
+
+    # Recursive struct destructuring: fib_pair(n) -> (fib(n), fib(n+1))
+    fib_pair = fix(
+        f,
+        lamb(
+            [x],
+            [int32_t],
+            condition(
+                x <= 0,
+                struct_val(0, 1),
+                let((a, b), f(x - 1), struct_val(b, a + b)),
+            ),
+        ),
+    )
+    fib_fn = compiler.compile_ordered(fib_pair(x), [("x", int32_t)])
+    assert fib_fn(0) == (0, 1)
+    assert fib_fn(7) == (13, 21)
+    assert evaluate(fib_pair(x), {"x": 7}) == (13, 21)
+
+    # Recursive function mixing monadic bind with plain base return -> TypeError
+    bad_rec = fix(
+        f,
+        lamb([x], [int32_t], condition(x > 0, do((r, ok(x)), f(x - 1)), 0)),
+    )
+    with pytest.raises(TypeError, match="StatusOr"):
+        compiler.compile_ordered(bad_rec(x), [("x", int32_t)])
+
+    # Infinite recursion with no base case -> TypeError
+    inf_rec = fix(f, lamb([x], [int32_t], f(x)))
+    with pytest.raises(TypeError, match="Cannot deduce return type"):
+        compiler.compile_ordered(inf_rec(x), [("x", int32_t)])
+
+
+def test_void_monad_soundness_and_maybe_void():
+    compiler = Compiler()
+    x, code, val = variable("x"), variable("code"), variable("val")
+
+    # Void monad must not unify with non-void monad
+    with pytest.raises(TypeError, match="Cannot unify"):
+        compiler.compile_ordered(condition(x > 0, ok(), ok(42)), [("x", int32_t)])
+    with pytest.raises(TypeError, match="Cannot unify"):
+        compiler.compile_ordered(condition(x > 0, just(), just(42)), [("x", int32_t)])
+
+    # Maybe[void] returns True for just() and False for nothing()
+    maybe_void_fn = compiler.compile_ordered(condition(x > 0, just(), nothing()), [("x", int32_t)])
+    assert maybe_void_fn(5) is True
+    assert maybe_void_fn(0) is False
+
+    # StatusOr[void] destructured locally as 1-tuple (code,)
+    check_pos = lamb([x], [int32_t], condition(x > 0, ok(), err(7)))
+    destr_void = let((code,), check_pos(x), code)
+    fn_dv = compiler.compile_ordered(destr_void, [("x", int32_t)])
+    assert fn_dv(5) == 0
+    assert fn_dv(-1) == 7
+    assert evaluate(destr_void, {"x": 5}) == 0
+    assert evaluate(destr_void, {"x": -1}) == 7
+
+    # Untyped err(42) cannot be destructured directly without value_type
+    with pytest.raises(TypeError, match="value_type"):
+        compiler.compile_ordered(let((code, val), err(42), code), [("x", int32_t)])
+    fn_typed_err = compiler.compile_ordered(
+        let((code, val), err(42, int32_t), condition(code == 0, val, -code)),
+        [("x", int32_t)],
+    )
+    assert fn_typed_err(0) == -42
+
+
+def test_struct_arguments_promotion_and_returned_monadic_funptr():
+    compiler = Compiler()
+    p = variable("p")
+    a, b = variable("a"), variable("b")
+    x = variable("x")
+
+    # Top-level struct argument (8-byte {i32, i32} that packs into 1 SysV register in C)
+    pair_t = struct([int32_t, int32_t])
+    unpack_fn = compiler.compile_ordered(let((a, b), p, a * 1000 + b), [("p", pair_t)])
+    assert unpack_fn((12, 34)) == 12034
+
+    # Struct argument -> struct return round-trip
+    swap_scale = compiler.compile_ordered(
+        let((a, b), p, struct_val(b * 2.5, a + 1)),
+        [("p", pair_t)],
+    )
+    d_out, i_out = swap_scale((10, 4))
+    assert d_out == pytest.approx(10.0)
+    assert i_out == 11
+
+    # Element-wise promotion of plain structs across condition branches
+    promoted_struct = compiler.compile_ordered(
+        condition(x > 0, struct_val(1, 2), struct_val(1.5, 3)),
+        [("x", int32_t)],
+    )
+    assert promoted_struct(1) == pytest.approx((1.0, 2))
+    assert promoted_struct(-1) == pytest.approx((1.5, 3))
+
+    # Returning a function pointer to a monadic function and invoking it from Python
+    monadic_lamb = lamb([x], [int32_t], condition(x >= 0, ok(x * 10), err(5)))
+    get_fn = compiler.compile_closed(monadic_lamb)
+    fn_ptr = get_fn()
+    assert fn_ptr(5) == 50
+    with pytest.raises(LLVMStatusError) as exc_info:
+        fn_ptr(-1)
+    assert exc_info.value.code == 5
+
+
+def test_store_and_err_type_validation():
+    compiler = Compiler()
+    x = variable("x")
+    p = variable("p")
+
+    with pytest.raises(TypeError, match="pointer"):
+        compiler.compile_ordered(do(store(x, 0, 1), x), [("x", int32_t)])
+
+    with pytest.raises(TypeError, match="Struct/Monad"):
+        compiler.compile_ordered(do(store(p, struct_val(1, 2), 1.0), 0), [("p", pointer(double_t))])
+
+    with pytest.raises(TypeError, match="Struct/Monad"):
+        compiler.compile_ordered(err(struct_val(1, 2), int32_t), [("x", int32_t)])
+
+
+def test_status_or_err_zero_and_out_of_range():
+    compiler = Compiler()
+    x = variable("x")
+
+    # Constant 0 or out-of-int32-range rejected at compile time (M1)
+    with pytest.raises(ValueError, match="non-zero int32"):
+        compiler.compile_ordered(condition(x > 0, ok(x), err(0)), [("x", int32_t)])
+    with pytest.raises(ValueError, match="non-zero int32"):
+        compiler.compile_ordered(condition(x > 0, ok(x), err(1 << 32)), [("x", int32_t)])
+    with pytest.raises(ValueError, match="non-zero int32"):
+        compiler.compile_ordered(condition(x > 0, ok(x), err(-(1 << 31) - 1)), [("x", int32_t)])
+
+    # LLVMStatusError validates code directly
+    with pytest.raises(ValueError, match="non-zero int32"):
+        LLVMStatusError(0)
+    with pytest.raises(ValueError, match="non-zero int32"):
+        LLVMStatusError(1 << 32)
+
+    # Dynamic code == 0 at runtime is mapped to non-zero sentinel (1), never ok
+    expr_dyn = condition(x > 10, ok(x), err(x))
+    fn = compiler.compile_ordered(expr_dyn, [("x", int32_t)])
+    assert fn(20) == 20
+    with pytest.raises(LLVMStatusError) as exc_zero:
+        fn(0)
+    assert exc_zero.value.code == 1
+    assert evaluate(expr_dyn, {"x": 0}).fields == (1, None)
+    with pytest.raises(LLVMStatusError) as exc_nonzero:
+        fn(7)
+    assert exc_nonzero.value.code == 7
+
+    # Unsigned bool_t (i1) error code zero-extends to +1 rather than sign-extending to -1
+    b = variable("b")
+    expr_bool_err = err(b, int32_t)
+    fn_bool_err = compiler.compile_ordered(expr_bool_err, [("b", bool_t)])
+    with pytest.raises(LLVMStatusError) as exc_bool:
+        fn_bool_err(True)
+    assert exc_bool.value.code == 1
+    assert evaluate(expr_bool_err, {"b": True}).fields == (1, None)
+
+
+def test_lambda_rejects_outer_local_capture():
+    compiler = Compiler()
+    x, y, a, b = variable("x"), variable("y"), variable("a"), variable("b")
+    f = variable("f")
+
+    # Capturing let-bound outer local variable -> TypeError (M3)
+    with pytest.raises(TypeError, match="closures are not supported"):
+        compiler.compile_ordered(
+            let(y, x + 1, lamb([a], [int32_t], a + y)(3)),
+            [("x", int32_t)],
+        )
+
+    # Capturing outer function parameter -> TypeError (M3)
+    with pytest.raises(TypeError, match="closures are not supported"):
+        compiler.compile_ordered(
+            lamb([a], [int32_t], a + x)(3),
+            [("x", int32_t)],
+        )
+
+    # Referencing an outer let-bound function IS allowed (module-level ir.Function)
+    fn_ok = compiler.compile_ordered(
+        let(f, lamb([a], [int32_t], a + 1), lamb([b], [int32_t], f(b) * 2)(x)),
+        [("x", int32_t)],
+    )
+    assert fn_ok(5) == 12
+
+    # Two lambdas with the same body calling different outer let-bound functions do not collide
+    fn_distinct = compiler.compile_ordered(
+        let(
+            f,
+            lamb([a], [int32_t], a + 1),
+            lamb([b], [int32_t], f(b))(x)
+            + let(f, lamb([a], [int32_t], a + 10), lamb([b], [int32_t], f(b))(x)),
+        ),
+        [("x", int32_t)],
+    )
+    assert fn_distinct(5) == 21
+
+
+def test_non_converging_fix_raises_type_error():
+    compiler = Compiler()
+    x, f = variable("x"), variable("f")
+
+    # Each inference iteration nests another StatusOr[...] -> never converges (M5)
+    diverging = fix(
+        f,
+        lamb([x], [int32_t], condition(x <= 0, err(1), ok(f(x - 1)))),
+    )
+    with pytest.raises(TypeError, match="did not converge"):
+        compiler.compile_ordered(diverging(x), [("x", int32_t)])
+
+
+def test_monad_err_does_not_decode_payload():
+    compiler = Compiler()
+    x, s = variable("x"), variable("s")
+
+    # M6: cstring payload on error path must not be dereferenced/decoded
+    fn = compiler.compile_ordered(
+        condition(x > 0, ok(s), err(3, cstring)), [("x", int32_t), ("s", cstring)]
+    )
+    assert fn(1, "hi") == "hi"
+    with pytest.raises(LLVMStatusError) as exc_info:
+        fn(0, "hi")
+    assert exc_info.value.code == 3
+
+    # Custom handler sees (code, None) on error without decoding payload
+    compiler2 = Compiler()
+    compiler2.register_type_handler("StatusOr", lambda fields: fields)
+    fn2 = compiler2.compile_ordered(
+        condition(x > 0, ok(s), err(3, cstring)), [("x", int32_t), ("s", cstring)]
+    )
+    assert fn2(1, "hi") == (0, "hi")
+    assert fn2(0, "hi") == (3, None)
+
+
+def test_deep_expression_compiles_linearly():
+    compiler = Compiler()
+    x = variable("x")
+
+    # G1: deeply nested condition and chained additions compile quickly
+    expr = x
+    for i in range(150):
+        expr = condition(x == i, i * 2, expr)
+    fn = compiler.compile_ordered(expr, [("x", int32_t)])
+    assert fn(42) == 84
+    assert fn(200) == 200
+
+    chain = x
+    for _ in range(300):
+        chain = chain + 1
+    fn_chain = compiler.compile_ordered(chain, [("x", int32_t)])
+    assert fn_chain(5) == 305
