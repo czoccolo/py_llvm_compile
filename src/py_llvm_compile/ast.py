@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, Generic, TypeVar
 
@@ -201,6 +202,72 @@ class extern(expression):
 
     def _accept(self, visitor: ASTVisitor[T]) -> T:
         return visitor.visit_extern(self._name, self._return_type, self._param_types)
+
+
+class intrinsic(expression):
+    """Built-in type-overloaded intrinsic call (e.g. ``intrinsics.exp(x)``)."""
+
+    def __init__(self, name: str, *args: Any) -> None:
+        self._name = name
+        self._args = [box(arg) for arg in args]
+
+    def __str__(self) -> str:
+        args_str = ", ".join(str(a) for a in self._args)
+        return f"intrinsic.{self._name}({args_str})"
+
+    def _accept(self, visitor: ASTVisitor[T]) -> T:
+        return visitor.visit_intrinsic(self._name, self._args)
+
+
+class _IntrinsicsNamespace:
+    """Namespace of built-in overloaded math/FP intrinsics (``intrinsics.*``).
+
+    Each helper constructs an :class:`intrinsic` AST node that is overloaded on
+    floating-point argument types (``float_t``, ``double_t``, etc.) and lowered
+    directly to LLVM intrinsics or comparison IR without intercepting ``extern``
+    symbols.
+    """
+
+    @staticmethod
+    def exp(x: Any) -> intrinsic:
+        """Natural exponential ``e**x`` (``llvm.exp.fXX``)."""
+        return intrinsic("exp", x)
+
+    @staticmethod
+    def log(x: Any) -> intrinsic:
+        """Natural logarithm ``ln(x)`` (``llvm.log.fXX``)."""
+        return intrinsic("log", x)
+
+    @staticmethod
+    def maxnum(x: Any, y: Any) -> intrinsic:
+        """IEEE-754 maxNum ``fmax(x, y)`` (``llvm.maxnum.fXX``); ignores a single NaN."""
+        return intrinsic("maxnum", x, y)
+
+    @staticmethod
+    def minnum(x: Any, y: Any) -> intrinsic:
+        """IEEE-754 minNum ``fmin(x, y)`` (``llvm.minnum.fXX``); ignores a single NaN."""
+        return intrinsic("minnum", x, y)
+
+    fmax = maxnum
+    fmin = minnum
+
+    @staticmethod
+    def copysign(x: Any, y: Any) -> intrinsic:
+        """Magnitude of ``x`` with the sign of ``y`` (``llvm.copysign.fXX``)."""
+        return intrinsic("copysign", x, y)
+
+    @staticmethod
+    def isnan(x: Any) -> intrinsic:
+        """Return ``bool_t`` indicating whether ``x`` is NaN."""
+        return intrinsic("isnan", x)
+
+    @staticmethod
+    def isinf(x: Any) -> intrinsic:
+        """Return ``bool_t`` indicating whether ``x`` is ``+inf`` or ``-inf``."""
+        return intrinsic("isinf", x)
+
+
+intrinsics = _IntrinsicsNamespace()
 
 
 class function(expression):
@@ -468,6 +535,9 @@ class ASTVisitor(Generic[T]):
     def visit_store(self, ptr: expression, index: expression, value: expression) -> T:
         raise NotImplementedError
 
+    def visit_intrinsic(self, name: str, args: Sequence[expression]) -> T:
+        raise NotImplementedError
+
 
 class _EvalMonadVal:
     def __init__(
@@ -634,6 +704,43 @@ class EvalVisitor(ASTVisitor[Any]):
         val = value._accept(self)
         arr[idx] = val
         return None
+
+    def visit_intrinsic(self, name: str, args: Sequence[expression]) -> Any:
+        fn = self.ops.get(f"$intr.{name}") or _INTRINSIC_PY_OPS.get(name)
+        if fn is None:
+            raise ValueError(f"Unknown intrinsic: {name!r}")
+        return fn(*(arg._accept(self) for arg in args))
+
+
+def _eval_maxnum(a: Any, b: Any) -> float:
+    fa, fb = float(a), float(b)
+    if math.isnan(fa):
+        return fb
+    if math.isnan(fb):
+        return fa
+    return fa if fa >= fb else fb
+
+
+def _eval_minnum(a: Any, b: Any) -> float:
+    fa, fb = float(a), float(b)
+    if math.isnan(fa):
+        return fb
+    if math.isnan(fb):
+        return fa
+    return fa if fa <= fb else fb
+
+
+_INTRINSIC_PY_OPS: dict[str, Callable[..., Any]] = {
+    "exp": lambda x: math.exp(float(x)),
+    "log": lambda x: math.log(float(x)),
+    "maxnum": _eval_maxnum,
+    "minnum": _eval_minnum,
+    "fmax": _eval_maxnum,
+    "fmin": _eval_minnum,
+    "copysign": lambda x, y: math.copysign(float(x), float(y)),
+    "isnan": lambda x: math.isnan(float(x)),
+    "isinf": lambda x: math.isinf(float(x)),
+}
 
 
 PYTHON_OPS: dict[str, Callable[..., Any]] = {

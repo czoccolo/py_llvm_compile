@@ -503,6 +503,12 @@ class _RegisteredCallback:
     needs_adapter: bool
 
 
+# Overloaded intrinsics with a single type suffix but a value x value -> value
+# signature (llvmlite's declare_intrinsic would derive a one-argument signature
+# or fail on these).
+_TWO_ARG_VALUE_INTRINSICS = frozenset({"llvm.maxnum", "llvm.minnum", "llvm.copysign"})
+
+
 class CompilationUnit:
     """A single self-contained IR module to be optimized and linked into LLJIT."""
 
@@ -518,6 +524,13 @@ class CompilationUnit:
         self.new_exports: list[tuple[str, ir.FunctionType, str]] = []
 
     def intrinsic(self, which: str, *types: ir.Type) -> ir.Function:
+        # Overloaded intrinsics whose LLVM name carries a single type suffix but
+        # whose signature is value x value -> value (e.g. llvm.maxnum.f64);
+        # declare_intrinsic cannot derive these from the type list alone, so the
+        # function type is passed explicitly.
+        if which in _TWO_ARG_VALUE_INTRINSICS and len(types) == 1:
+            fnty = LLVMType.function(types[0], list(types) * 2)
+            return self.module.declare_intrinsic(which, list(types), fnty=fnty)
         return self.module.declare_intrinsic(which, list(types))
 
     def create_global_constant(self, llvm_v: ir.Constant) -> ir.GlobalVariable:

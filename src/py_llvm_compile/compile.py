@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import llvmlite.ir as ir
@@ -304,6 +305,89 @@ def _infer_fixed_point(
     )
 
 
+# ---------------------------------------------------------------------------
+# Built-in overloaded math/FP intrinsics (``intrinsics.*`` / ``intrinsic`` AST
+# node).  Overloaded over all ``real`` types (``float_t``, ``double_t``, ...)
+# based on argument types; integer arguments promote to ``double_t``.
+# ---------------------------------------------------------------------------
+
+
+def _promote_fp_types(arg_types: Sequence[ASTType]) -> real:
+    """Promote numeric argument types to a common floating-point ``real`` type."""
+    acc = arg_types[0]
+    for t in arg_types[1:]:
+        acc = _ast_type_promote(acc, t)
+    if isinstance(acc, real):
+        return acc
+    return double_t
+
+
+@dataclass(frozen=True)
+class _IntrinsicSpec:
+    arity: int
+    returns_bool: bool
+    lower: Callable[[EnhancedBuilder, CompilationUnit, ir.Type, Sequence[ir.Value]], ir.Value]
+
+
+def _lower_llvm_intrinsic(
+    llvm_name: str,
+) -> Callable[[EnhancedBuilder, CompilationUnit, ir.Type, Sequence[ir.Value]], ir.Value]:
+    """Lower to an overloaded ``llvm.<op>.fXX`` intrinsic for the deduced FP type."""
+    short = llvm_name.removeprefix("llvm.")
+
+    def lower(
+        builder: EnhancedBuilder,
+        unit: CompilationUnit,
+        fp_ty: ir.Type,
+        args: Sequence[ir.Value],
+    ) -> ir.Value:
+        intr = unit.intrinsic(llvm_name, fp_ty)
+        return builder.call(intr, tuple(args), name=f"${short}")
+
+    return lower
+
+
+def _lower_isnan(
+    builder: EnhancedBuilder,
+    unit: CompilationUnit,
+    fp_ty: ir.Type,
+    args: Sequence[ir.Value],
+) -> ir.Value:
+    """``isnan(x)`` as unordered-unequal ``x != x`` (returns ``bool_t`` / ``i1``)."""
+    (x,) = args
+    return builder.fcmp_unordered("!=", x, x, name="$isnan")
+
+
+def _lower_isinf(
+    builder: EnhancedBuilder,
+    unit: CompilationUnit,
+    fp_ty: ir.Type,
+    args: Sequence[ir.Value],
+) -> ir.Value:
+    """``isinf(x)`` as ``llvm.fabs(x) == +inf`` (returns ``bool_t`` / ``i1``)."""
+    (x,) = args
+    fabs_intr = unit.intrinsic("llvm.fabs", fp_ty)
+    absf = builder.call(fabs_intr, (x,), name="$isinf.abs")
+    inf = ir.Constant(fp_ty, float("inf"))
+    return builder.fcmp_ordered("==", absf, inf, name="$isinf")
+
+
+_MAXNUM_SPEC = _IntrinsicSpec(2, False, _lower_llvm_intrinsic("llvm.maxnum"))
+_MINNUM_SPEC = _IntrinsicSpec(2, False, _lower_llvm_intrinsic("llvm.minnum"))
+
+_INTRINSIC_SPECS: dict[str, _IntrinsicSpec] = {
+    "exp": _IntrinsicSpec(1, False, _lower_llvm_intrinsic("llvm.exp")),
+    "log": _IntrinsicSpec(1, False, _lower_llvm_intrinsic("llvm.log")),
+    "maxnum": _MAXNUM_SPEC,
+    "minnum": _MINNUM_SPEC,
+    "fmax": _MAXNUM_SPEC,
+    "fmin": _MINNUM_SPEC,
+    "copysign": _IntrinsicSpec(2, False, _lower_llvm_intrinsic("llvm.copysign")),
+    "isnan": _IntrinsicSpec(1, True, _lower_isnan),
+    "isinf": _IntrinsicSpec(1, True, _lower_isinf),
+}
+
+
 class TypeDeductionVisitor(ASTVisitor[ASTType | None]):
     def __init__(
         self,
@@ -555,6 +639,25 @@ class TypeDeductionVisitor(ASTVisitor[ASTType | None]):
             if val_t is not None and not _can_coerce_ast_type(val_t, elem_t):
                 raise TypeError(f"Cannot store value of type {val_t} into pointer to {elem_t}")
         return void_t
+
+    def visit_intrinsic(self, name: str, args: Sequence[expression]) -> ASTType | None:
+        spec = _INTRINSIC_SPECS.get(name)
+        if spec is None:
+            raise ValueError(f"Unknown intrinsic: {name!r}")
+        if len(args) != spec.arity:
+            raise TypeError(
+                f"Intrinsic {name!r} expects {spec.arity} argument(s), got {len(args)}"
+            )
+        arg_types = [self.deduce(arg) for arg in args]
+        for t in arg_types:
+            _reject_struct_in_expr(t)
+            if t is not None and not _is_ast_number(t):
+                raise TypeError(f"Intrinsic {name!r} requires numeric arguments, got {t}")
+        if spec.returns_bool:
+            return bool_t
+        if any(t is None for t in arg_types):
+            return None
+        return _promote_fp_types([t for t in arg_types if t is not None])
 
 
 class _FuncBodyAdapter(expression):
@@ -919,20 +1022,30 @@ class CompileVisitor(ASTVisitor[ir.Value | None]):
         )
         return fn
 
-    def visit_call(self, fun: expression, args: Sequence[expression]) -> ir.Value | None:
-        fun_ast_t = self.type_v.deduce(fun)
-        assert isinstance(fun_ast_t, (func_type, _InternalFuncType))
-        llvm_fun = fun._accept(self)
-        assert llvm_fun is not None
-
-        coerced_args: list[ir.Value] = []
+    def _coerce_call_args(
+        self,
+        fun_ast_t: func_type | _InternalFuncType,
+        args: Sequence[expression],
+    ) -> list[ir.Value]:
+        """Evaluate ``args`` and coerce each to its declared formal type."""
+        coerced: list[ir.Value] = []
         for formal_t, actual_expr in zip(fun_ast_t.param_types, args, strict=True):
             actual_t = self.type_v.deduce(actual_expr)
             actual_val = actual_expr._accept(self)
             assert actual_t is not None and actual_val is not None
-            coerced_args.append(
+            coerced.append(
                 self.builder.coerce_ast(formal_t, actual_t, actual_val, "(argcast)")
             )
+        return coerced
+
+    def visit_call(self, fun: expression, args: Sequence[expression]) -> ir.Value | None:
+        fun_ast_t = self.type_v.deduce(fun)
+        assert isinstance(fun_ast_t, (func_type, _InternalFuncType))
+
+        llvm_fun = fun._accept(self)
+        assert llvm_fun is not None
+
+        coerced_args = self._coerce_call_args(fun_ast_t, args)
 
         logical_fn_ir = LLVMType.function(
             ast2llvm_type(fun_ast_t.return_type),
@@ -1079,6 +1192,23 @@ class CompileVisitor(ASTVisitor[ir.Value | None]):
         addr = self.builder.gep(ptr_val, (idx_coerced,), name="store_addr")
         self.builder.store(val_coerced, addr)
         return None
+
+    def visit_intrinsic(self, name: str, args: Sequence[expression]) -> ir.Value:
+        spec = _INTRINSIC_SPECS[name]
+        arg_types: list[ASTType] = []
+        arg_vals: list[ir.Value] = []
+        for arg in args:
+            at = self.type_v.deduce(arg)
+            av = arg._accept(self)
+            assert at is not None and av is not None
+            arg_types.append(at)
+            arg_vals.append(av)
+        fp_t = _promote_fp_types(arg_types)
+        coerced = [
+            self.builder.coerce_ast(fp_t, at, av, "(intrcast)")
+            for at, av in zip(arg_types, arg_vals, strict=True)
+        ]
+        return spec.lower(self.builder, self.unit, ast2llvm_type(fp_t), coerced)
 
 
 class Compiler:

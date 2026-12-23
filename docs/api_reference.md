@@ -81,6 +81,7 @@ Low-level ORC `LLJIT` manager backing `Compiler`. Multiple `Compiler` instances 
 - **`fix(var: variable, lamb_expr: expression)`**: Recursive fixed-point combinator with automatic return-type deduction.
 - **`function(name: str, params: Sequence[variable], param_types: Sequence[ASTType], expr: expression)`**: Named exported LLVM function (supports recursion and cross-unit linking).
 - **`extern(name: str, return_type: ASTType, param_types: Sequence[ASTType])`**: External C symbol, previously exported `function`, or registered callback.
+- **`intrinsic(name: str, *args)`** / **`intrinsics`**: Built-in type-overloaded math/FP intrinsics (`intrinsics.exp(x)`, `intrinsics.log(x)`, `intrinsics.maxnum(x, y)` / `fmax`, `intrinsics.minnum(x, y)` / `fmin`, `intrinsics.copysign(x, y)`, `intrinsics.isnan(x)`, `intrinsics.isinf(x)`). Overloaded over floating-point types (`float_t`, `double_t`, etc.) based on argument types; predicates return `bool_t`.
 - **`struct_val(*elements)`**: Construct a plain `struct` value.
 - **`expression`**, **`binop`**, **`unaryop`**, **`callexpr`**: Base AST expression class and operator/call node classes produced by overloaded Python operators.
 
