@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 import ctypes
-import sys
+import functools
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -27,6 +27,17 @@ from typing import Any
 import llvmlite.binding as llvm
 import llvmlite.ir as ir
 
+from ._cpython_abi import (
+    Py_buffer,
+    acquire_buffer_ptr,
+    bind_fastcall_trampoline,
+    can_emit_fastcall,
+    check_py_buffer,
+    emit_indirect_fastcall_trampoline,
+    maybe_emit_fastcall_trampoline,
+    release_py_buffer,
+    scalar_ctypes_type,
+)
 from .ast import (
     ASTType,
     MonadType,
@@ -55,46 +66,12 @@ llvm.initialize_native_target()
 llvm.initialize_native_asmprinter()
 
 _CDATA_BASE: type[Any] = ctypes.c_int.__mro__[-2]
+_PTR_BITS = ctypes.sizeof(ctypes.c_void_p) * 8
 _struct_ctypes_cache: dict[tuple[Any, ...], type[ctypes.Structure]] = {}
 _monad_ir_types: dict[ir.IdentifiedStructType, tuple[str, ir.Type]] = {}
 _UNRESOLVED_PAYLOAD = ir.global_context.get_identified_type("_UnresolvedPayload")
 if _UNRESOLVED_PAYLOAD.is_opaque:
     _UNRESOLVED_PAYLOAD.set_body()
-
-
-class Py_buffer(ctypes.Structure):
-    _fields_ = [
-        ("buf", ctypes.c_void_p),
-        ("obj", ctypes.py_object),
-        ("len", ctypes.c_ssize_t),
-        ("itemsize", ctypes.c_ssize_t),
-        ("readonly", ctypes.c_int),
-        ("ndim", ctypes.c_int),
-        ("format", ctypes.c_char_p),
-        ("shape", ctypes.POINTER(ctypes.c_ssize_t)),
-        ("strides", ctypes.POINTER(ctypes.c_ssize_t)),
-        ("suboffsets", ctypes.POINTER(ctypes.c_ssize_t)),
-        ("internal", ctypes.c_void_p),
-    ]
-
-
-_PyBUF_WRITABLE = 0x0001
-_PyBUF_FORMAT = 0x0004
-_PyBUF_ND = 0x0008
-_PyBUF_STRIDES = 0x0010 | _PyBUF_ND
-_PyBUF_C_CONTIGUOUS = 0x0020 | _PyBUF_STRIDES
-
-_PyObject_CheckBuffer = ctypes.pythonapi.PyObject_CheckBuffer
-_PyObject_CheckBuffer.argtypes = [ctypes.py_object]
-_PyObject_CheckBuffer.restype = ctypes.c_int
-
-_PyObject_GetBuffer = ctypes.pythonapi.PyObject_GetBuffer
-_PyObject_GetBuffer.argtypes = [ctypes.py_object, ctypes.POINTER(Py_buffer), ctypes.c_int]
-_PyObject_GetBuffer.restype = ctypes.c_int
-
-_PyBuffer_Release = ctypes.pythonapi.PyBuffer_Release
-_PyBuffer_Release.argtypes = [ctypes.POINTER(Py_buffer)]
-_PyBuffer_Release.restype = None
 
 
 class _CallFrame:
@@ -107,8 +84,7 @@ class _CallFrame:
 
     def release(self) -> None:
         while self.buffers:
-            view = self.buffers.pop()
-            _PyBuffer_Release(ctypes.byref(view))
+            release_py_buffer(self.buffers.pop())
         self.keepalives.clear()
 
 
@@ -522,6 +498,7 @@ class CompilationUnit:
         self.dep_libs: set[str] = set()
         self.imported_symbols: dict[str, int] = {}
         self.new_exports: list[tuple[str, ir.FunctionType, str]] = []
+        self.uses_callbacks: bool = False
 
     def intrinsic(self, which: str, *types: ir.Type) -> ir.Function:
         # Overloaded intrinsics whose LLVM name carries a single type suffix but
@@ -607,6 +584,7 @@ class CompilationUnit:
         if reg_cb is not None:
             if sig != reg_cb.logical_sig:
                 raise TypeError(f"Wrong signature for function {name}")
+            self.uses_callbacks = True
             self.imported_symbols[reg_cb.import_name] = reg_cb.addr
             if reg_cb.needs_adapter:
                 return self._emit_registered_callback_adapter(reg_cb)
@@ -671,12 +649,16 @@ class LLVMContext:
         self._lib_counter = 0
         self.exported_functions: dict[str, tuple[ir.FunctionType, str, str]] = {}
         self._registered_callbacks: dict[str, _RegisteredCallback] = {}
+        self._libs_with_callbacks: set[str] = set()
         self._trackers: list[llvm.ResourceTracker] = []
         self.last_ir: str | None = None
         self.type_handlers: dict[str, Callable[[tuple[Any, ...]], Any]] = {
             family: desc.default_python_handler for family, desc in _monad_registry.items()
         }
         self._funptr_trampoline_cache: dict[tuple[ASTType, int], Callable[..., Any]] = {}
+
+    def _unit_uses_callbacks(self, unit: CompilationUnit) -> bool:
+        return unit.uses_callbacks or any(dep in self._libs_with_callbacks for dep in unit.dep_libs)
 
     def register_type_handler(
         self, type_key: str, handler: Callable[[tuple[Any, ...]], Any]
@@ -730,13 +712,21 @@ class LLVMContext:
         return str(llvm_mod)
 
     def link_unit(
-        self, unit: CompilationUnit, entry_fun: ir.Function
+        self,
+        unit: CompilationUnit,
+        entry_fun: ir.Function,
+        *,
+        extra_exports: Sequence[ir.Function] = (),
+        record_ir: bool = True,
     ) -> tuple[int, llvm.ResourceTracker]:
         opt_ir = self._optimize(str(unit.module))
-        self.last_ir = opt_ir
+        if record_ir:
+            self.last_ir = opt_ir
 
         lib_name = f"lib_{self._lib_counter}"
         self._lib_counter += 1
+        if self._unit_uses_callbacks(unit):
+            self._libs_with_callbacks.add(lib_name)
 
         builder = llvm.JITLibraryBuilder().add_ir(opt_ir)
         for dep in sorted(unit.dep_libs):
@@ -746,6 +736,8 @@ class LLVMContext:
         builder.add_current_process()
 
         builder.export_symbol(entry_fun.name)
+        for extra_fn in extra_exports:
+            builder.export_symbol(extra_fn.name)
         for exp_name, _sig, _key in unit.new_exports:
             builder.export_symbol(exp_name)
 
@@ -781,8 +773,15 @@ class LLVMContext:
                 context=self,
             )
 
-        addr, tracker = self.link_unit(unit, llvm_fun)
-        return _wrap_ast_callable(
+        fc_tramp = (
+            None
+            if self._unit_uses_callbacks(unit)
+            else maybe_emit_fastcall_trampoline(unit, llvm_fun, arg_ast_types, ret_ast_type)
+        )
+        addr, tracker = self.link_unit(
+            unit, llvm_fun, extra_exports=(fc_tramp,) if fc_tramp is not None else ()
+        )
+        wrapped = _wrap_ast_callable(
             arg_ast_types,
             ret_ast_type,
             addr,
@@ -791,6 +790,9 @@ class LLVMContext:
             type_handlers=self.type_handlers,
             context=self,
         )
+        if fc_tramp is not None:
+            return bind_fastcall_trampoline(llvm_fun.name, tracker, fc_tramp, wrapped)
+        return wrapped
 
     def wrap_returned_funptr(
         self,
@@ -806,6 +808,33 @@ class LLVMContext:
         )
         needs_tramp = _needs_c_abi_trampoline(logical_sig)
         if not needs_tramp:
+            if not self._libs_with_callbacks and can_emit_fastcall(
+                fn_ast_type.param_types, fn_ast_type.return_type
+            ):
+                cache_key = (fn_ast_type, addr)
+                if cache_key in self._funptr_trampoline_cache:
+                    return self._funptr_trampoline_cache[cache_key]
+                unit = self.new_unit()
+                fc_tramp = emit_indirect_fastcall_trampoline(
+                    unit,
+                    addr,
+                    logical_sig,
+                    fn_ast_type.param_types,
+                    fn_ast_type.return_type,
+                )
+                _, tracker = self.link_unit(unit, fc_tramp, record_ir=False)
+                slow_fallback = _wrap_ast_callable(
+                    fn_ast_type.param_types,
+                    fn_ast_type.return_type,
+                    addr,
+                    use_c_abi_tramp=False,
+                    keepalive=(self, tracker, keepalive),
+                    type_handlers=active_handlers,
+                    context=self,
+                )
+                wrapped = bind_fastcall_trampoline("fnptr", tracker, fc_tramp, slow_fallback)
+                self._funptr_trampoline_cache[cache_key] = wrapped
+                return wrapped
             return _wrap_ast_callable(
                 fn_ast_type.param_types,
                 fn_ast_type.return_type,
@@ -831,7 +860,7 @@ class LLVMContext:
             return self._funptr_trampoline_cache[cache_key]
         unit = self.new_unit()
         tramp = _make_indirect_c_abi_trampoline(unit, addr, logical_sig)
-        tramp_addr, tracker = self.link_unit(unit, tramp)
+        tramp_addr, tracker = self.link_unit(unit, tramp, record_ir=False)
         wrapped = _wrap_ast_callable(
             fn_ast_type.param_types,
             fn_ast_type.return_type,
@@ -951,26 +980,8 @@ def _get_or_create_struct_ctype(field_ctypes: Sequence[Any]) -> type[ctypes.Stru
 
 
 def ast_ctypes_type(ast_t: ASTType) -> Any:
-    if isinstance(ast_t, integer):
-        if ast_t.bits == 1:
-            return ctypes.c_bool
-        if ast_t.signed:
-            if ast_t.bits <= 8:
-                return ctypes.c_int8
-            if ast_t.bits <= 16:
-                return ctypes.c_int16
-            if ast_t.bits <= 32:
-                return ctypes.c_int32
-            return ctypes.c_int64
-        if ast_t.bits <= 8:
-            return ctypes.c_uint8
-        if ast_t.bits <= 16:
-            return ctypes.c_uint16
-        if ast_t.bits <= 32:
-            return ctypes.c_uint32
-        return ctypes.c_uint64
-    if isinstance(ast_t, real):
-        return ctypes.c_float if ast_t.bits == 32 else ctypes.c_double
+    if isinstance(ast_t, (integer, real)):
+        return scalar_ctypes_type(ast_t)
     if isinstance(ast_t, _CStringType):
         return ctypes.c_char_p
     if isinstance(ast_t, pointer):
@@ -1020,84 +1031,6 @@ def ctypes_type(llvm_t: ir.Type) -> Any:
     if isinstance(llvm_t, ir.VoidType):
         return None
     raise TypeError(f"Cannot convert llvm type {llvm_t} to ctypes")
-
-
-_NATIVE_ENDIAN_PREFIX = "<" if sys.byteorder == "little" else ">"
-_OPPOSITE_ENDIAN_PREFIXES = (">", "!") if sys.byteorder == "little" else ("<",)
-
-
-def _expected_buffer_formats(
-    elem_t: ASTType, *, readonly: bool = False
-) -> tuple[tuple[str, ...], int]:
-    if isinstance(elem_t, integer):
-        if elem_t.bits == 1:
-            return (("?",), 1)
-        if elem_t.bits == 8:
-            if elem_t.signed:
-                return (("b", "B") if readonly else ("b",), 1)
-            return (("B",), 1)
-        if elem_t.bits == 16:
-            return (("h",) if elem_t.signed else ("H",), 2)
-        if elem_t.bits == 32:
-            return (("i", "l") if elem_t.signed else ("I", "L"), 4)
-        if elem_t.bits == 64:
-            return (("q", "l", "n") if elem_t.signed else ("Q", "L", "N"), 8)
-    if isinstance(elem_t, real):
-        if elem_t.bits == 32:
-            return (("f",), 4)
-        if elem_t.bits == 64:
-            return (("d",), 8)
-    raise TypeError(
-        f"Buffer Protocol marshaling is only supported for scalar pointers, got {elem_t}"
-    )
-
-
-def _validate_buffer_dtype(view: Py_buffer, elem_t: ASTType, *, readonly: bool = False) -> None:
-    expected_codes, expected_size = _expected_buffer_formats(elem_t, readonly=readonly)
-    raw_fmt = "B" if view.format is None else view.format.decode("ascii", errors="replace")
-    fmt = raw_fmt
-    if (
-        fmt
-        and fmt[0] in ("@", "=", "|", _NATIVE_ENDIAN_PREFIX)
-        or (fmt and fmt[0] == "!" and sys.byteorder == "big")
-    ):
-        fmt = fmt[1:]
-    elif fmt and fmt[0] in _OPPOSITE_ENDIAN_PREFIXES:
-        raise TypeError(
-            f"Non-native byte order in buffer format {raw_fmt!r} for element type {elem_t}"
-        )
-    if fmt not in expected_codes or view.itemsize != expected_size:
-        raise TypeError(
-            f"Buffer format {raw_fmt!r} (itemsize={view.itemsize}) does not match "
-            f"expected element type {elem_t}"
-        )
-
-
-def _acquire_buffer_ptr(py_v: Any, ptr_t: pointer, frame: _CallFrame) -> Any:
-    """Acquire a C-contiguous Buffer Protocol view and return a typed raw pointer.
-
-    Note: the returned pointer carries no length metadata; callers must pass
-    the element count explicitly to the compiled function.
-    """
-    flags = _PyBUF_C_CONTIGUOUS | _PyBUF_FORMAT
-    if not ptr_t.readonly:
-        flags |= _PyBUF_WRITABLE
-    view = Py_buffer()
-    _PyObject_GetBuffer(py_v, ctypes.byref(view), flags)
-    try:
-        _validate_buffer_dtype(view, ptr_t.element, readonly=ptr_t.readonly)
-        elem_ctype = ast_ctypes_type(ptr_t.element)
-        alignment = ctypes.alignment(elem_ctype)
-        if view.buf and alignment > 1 and (view.buf % alignment) != 0:
-            raise ValueError(
-                f"Buffer address {view.buf:#x} is not aligned to {alignment} bytes "
-                f"for element type {ptr_t.element}"
-            )
-    except BaseException:
-        _PyBuffer_Release(ctypes.byref(view))
-        raise
-    frame.buffers.append(view)
-    return ctypes.cast(view.buf, ctypes.POINTER(elem_ctype))
 
 
 def _pack_ast_ctypes_struct(
@@ -1202,8 +1135,8 @@ def _to_ast_ctypes_arg(
             ):
                 return ctypes.cast(py_v, ctypes.POINTER(elem_ctype))
             return py_v
-        if _PyObject_CheckBuffer(py_v) == 1:
-            return _acquire_buffer_ptr(py_v, ast_t, frame)
+        if check_py_buffer(py_v):
+            return acquire_buffer_ptr(py_v, ast_t, frame.buffers)
         return py_v
 
     return py_v
@@ -1696,7 +1629,7 @@ def _make_indirect_c_abi_trampoline(
     tramp_name = unit.module.get_unique_name("fnptr__c_abi")
     tramp = unit.add_function(tramp_ty, tramp_name)
     ptr_ty = LLVMType.pointer(fn_ty)
-    addr_const = ir.Constant(LLVMType.int(64), addr)
+    addr_const = ir.Constant(LLVMType.int(_PTR_BITS), addr)
     _emit_c_abi_trampoline_body(tramp, fn_ty, lambda b: b.inttoptr(addr_const, ptr_ty))
     return tramp
 
@@ -2071,33 +2004,39 @@ class CompiledFunction:
         self._fn = fn
         self.llvm_fun = llvm_fun
         self.arg_t = list(arg_types)
+        self._arg_names = tuple(name for (_, name) in self.arg_t)
         self.return_t = return_type
         self.arg_ast_types = tuple(arg_ast_types)
         self.return_ast_type = return_ast_type
 
     def __call__(self, **args: Any) -> Any:
-        ordered_args = [args[name] for (_, name) in self.arg_t]
-        return self._fn(*ordered_args)
+        return self._fn(*(args[name] for name in self._arg_names))
 
 
-class CompiledOrderedFunction:
+class CompiledOrderedFunction(functools.partial):  # type: ignore[type-arg]
     """JIT-compiled callable invoked with positional arguments matching ``var_types`` order."""
 
-    def __init__(
-        self,
+    _fn: Callable[..., Any]
+    llvm_fun: ir.Function
+    arg_t: list[ir.Type]
+    return_t: ir.Type
+    arg_ast_types: tuple[ASTType, ...]
+    return_ast_type: ASTType
+
+    def __new__(
+        cls,
         fn: Callable[..., Any],
         llvm_fun: ir.Function,
         arg_types: Iterable[ir.Type],
         return_type: ir.Type,
         arg_ast_types: Sequence[ASTType] = (),
         return_ast_type: ASTType = void_t,
-    ) -> None:
-        self._fn = fn
-        self.llvm_fun = llvm_fun
-        self.arg_t = list(arg_types)
-        self.return_t = return_type
-        self.arg_ast_types = tuple(arg_ast_types)
-        self.return_ast_type = return_ast_type
-
-    def __call__(self, *args: Any) -> Any:
-        return self._fn(*args)
+    ) -> CompiledOrderedFunction:
+        obj = super().__new__(cls, fn)
+        obj._fn = fn
+        obj.llvm_fun = llvm_fun
+        obj.arg_t = list(arg_types)
+        obj.return_t = return_type
+        obj.arg_ast_types = tuple(arg_ast_types)
+        obj.return_ast_type = return_ast_type
+        return obj
